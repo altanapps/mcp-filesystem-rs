@@ -608,9 +608,9 @@ fn test_server_initiated_roots_list_and_confine_roots() {
     .with_confine_roots(true);
     let outside_uri = format!("file://{}", root_b.path().display());
     let applied = confined.update_roots_from_uris(&[outside_uri], false).unwrap();
-    // Should retain root_a and NOT include root_b
-    assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0], fs::canonicalize(root_a.path()).unwrap());
+    // Should retain root_a (and any symlink alias on macOS) and NOT include root_b
+    assert!(applied.contains(&fs::canonicalize(root_a.path()).unwrap()));
+    assert!(!applied.contains(&fs::canonicalize(root_b.path()).unwrap()));
 }
 
 #[test]

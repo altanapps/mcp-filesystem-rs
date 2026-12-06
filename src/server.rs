@@ -616,7 +616,7 @@ fn dispatch_tool(
                 .map(|r| {
                     total_bytes += r.bytes_read;
                     match r.content {
-                        Ok(body) => format!("{}:\n{}", r.path, body),
+                        Ok(body) => format!("{}:\n{}\n", r.path, body),
                         Err(e) => format!("{}: Error - {}", r.path, e),
                     }
                 })
@@ -808,7 +808,7 @@ fn dispatch_tool(
                 },
                 cancel,
             )?;
-            let text = if out.matches.is_empty() {
+            let mut text = if out.matches.is_empty() {
                 format!(
                     "No matches found for pattern '{}' in {}",
                     pattern_display, path_display
@@ -823,6 +823,12 @@ fn dispatch_tool(
             } else {
                 out.matches.join("\n")
             };
+            if !out.unreadable.is_empty() {
+                text.push_str(&format!(
+                    "\n\nWarning: some directories could not be read:\n{}",
+                    out.unreadable.join("\n")
+                ));
+            }
             let bytes = text.len() as u64;
             Ok((CallToolResult::text(text), bytes))
         }

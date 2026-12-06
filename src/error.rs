@@ -6,7 +6,7 @@ pub enum FsError {
     #[error("{0}")]
     AccessDenied(String),
 
-    #[error("Broken symlink: {0}")]
+    #[error("Broken symlink: {0} points to a target that does not exist")]
     BrokenSymlink(String),
 
     #[error("Parent directory does not exist: {0}")]

@@ -301,7 +301,7 @@ pub fn edit_file(
     let original_lf = normalize_line_endings(&raw);
     let mut modified_lf = original_lf.clone();
 
-    for edit in edits {
+    for (edit_idx, edit) in edits.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(FsError::Cancelled);
         }
@@ -322,7 +322,13 @@ pub fn edit_file(
             next.push_str(&modified_lf[pos + norm_old.len()..]);
             modified_lf = next;
         } else {
-            match replace_whitespace_normalized(&modified_lf, &norm_old, &norm_new) {
+            match replace_whitespace_normalized(
+                &modified_lf,
+                &norm_old,
+                &norm_new,
+                edit_idx + 1,
+                edits.len(),
+            ) {
                 Ok(replaced) => modified_lf = replaced,
                 Err(msg) => return Err(FsError::InvalidInput(msg)),
             }
@@ -331,7 +337,10 @@ pub fn edit_file(
 
     let raw_diff = TextDiff::from_lines(&original_lf, &modified_lf)
         .unified_diff()
-        .header(&format!("a/{}", abs_display), &format!("b/{}", abs_display))
+        .header(
+            &format!("{}\toriginal", abs_display),
+            &format!("{}\tmodified", abs_display),
+        )
         .to_string();
     let diff_body = format!(
         "Index: {}\n===================================================================\n{}",
@@ -408,10 +417,10 @@ pub fn move_file(
         ));
     }
 
-    // Prevent moving a directory into its own subtree
+    // Prevent moving a directory into its own subtree (#5555)
     if dst.abs_path.starts_with(&src.abs_path) && dst.abs_path != src.abs_path {
         return Err(FsError::InvalidInput(format!(
-            "Cannot move directory '{}' into its own subdirectory '{}'",
+            "Cannot move a directory into itself: {} -> {}",
             src_display, dst_display
         )));
     }
@@ -494,7 +503,7 @@ fn fence_diff(body: &str) -> String {
         }
     }
     let fence: String = "`".repeat(fence_len);
-    format!("{}diff\n{}\n{}\n", fence, body.trim_end_matches('\n'), fence)
+    format!("{}diff\n{}\n{}\n\n", fence, body.trim_end_matches('\n'), fence)
 }
 
 #[allow(dead_code)]
@@ -560,6 +569,8 @@ fn replace_whitespace_normalized(
     content: &str,
     old_text: &str,
     new_text: &str,
+    edit_num: usize,
+    total_edits: usize,
 ) -> Result<String, String> {
     let content_lines: Vec<&str> = content.split('\n').collect();
     let old_has_trailing_nl = old_text.ends_with('\n');
@@ -570,7 +581,13 @@ fn replace_whitespace_normalized(
     };
     let old_lines: Vec<&str> = old_core.split('\n').collect();
     if old_lines.is_empty() || old_lines.len() > content_lines.len() {
-        return Err(format!("Could not find exact match for edit:\n{}", old_text));
+        return Err(format_no_match_error(
+            edit_num,
+            total_edits,
+            old_text,
+            &content_lines,
+            None,
+        ));
     }
 
     let mut matched_at_eof_without_nl = false;
@@ -650,14 +667,63 @@ fn replace_whitespace_normalized(
     }
 
     if matched_at_eof_without_nl {
-        return Err(format!(
-            "Could not find exact match for edit (oldText line {} (\"\") runs past the end of the file):\n{}",
+        let reason = format!(
+            "oldText line {} (\"\") runs past the end of the file, which ends at line {}.",
             old_lines.len() + 1,
-            old_text
+            content_lines.len()
+        );
+        return Err(format_no_match_error(
+            edit_num,
+            total_edits,
+            old_text,
+            &content_lines,
+            Some(&reason),
         ));
     }
 
-    Err(format!("Could not find exact match for edit:\n{}", old_text))
+    Err(format_no_match_error(
+        edit_num,
+        total_edits,
+        old_text,
+        &content_lines,
+        None,
+    ))
+}
+
+fn format_no_match_error(
+    edit_num: usize,
+    total_edits: usize,
+    old_text: &str,
+    content_lines: &[&str],
+    detail: Option<&str>,
+) -> String {
+    let total = content_lines.len();
+    // Drop trailing empty split element when file ends with '\n' for clean display count
+    let display_lines = if total > 1 && content_lines.last() == Some(&"") {
+        &content_lines[..total - 1]
+    } else {
+        content_lines
+    };
+    let disp_total = display_lines.len().max(1);
+    let end_idx = disp_total.min(20);
+    let width = end_idx.to_string().len();
+    let snippet: Vec<String> = display_lines[..end_idx]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>width$}: {}", i + 1, l, width = width))
+        .collect();
+
+    let reason = detail.unwrap_or("No matching text was found in the file.");
+    format!(
+        "Could not find exact match for edit {} of {}. {}\n\noldText:\n{}\n\nClosest text in the file (lines 1-{} of {}):\n{}\n",
+        edit_num,
+        total_edits,
+        reason,
+        old_text,
+        end_idx,
+        disp_total,
+        snippet.join("\n")
+    )
 }
 
 fn indent_unit(lines: &[&str]) -> String {

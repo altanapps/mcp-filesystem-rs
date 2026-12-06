@@ -144,9 +144,15 @@ impl Sandbox {
     ) -> FsResult<Vec<PathBuf>> {
         let mut new_entries = Vec::new();
         for uri in uris {
+            if uri.contains('\u{FFFD}') {
+                continue;
+            }
             let Some(path) = parse_file_uri(uri) else {
                 continue;
             };
+            if path.to_string_lossy().contains('\u{FFFD}') {
+                continue;
+            }
             let Ok(mut entry) = open_root(&path, self.global_read_only) else {
                 continue;
             };
@@ -190,7 +196,16 @@ impl Sandbox {
 
     pub fn allowed_directories(&self) -> Vec<PathBuf> {
         let guard = self.roots.read().expect("roots rwlock poisoned");
-        guard.iter().map(|r| r.canonical_path.clone()).collect()
+        let mut out = Vec::new();
+        for r in guard.iter() {
+            if r.display_path != r.canonical_path && !out.contains(&r.display_path) {
+                out.push(r.display_path.clone());
+            }
+            if !out.contains(&r.canonical_path) {
+                out.push(r.canonical_path.clone());
+            }
+        }
+        out
     }
 
     pub fn roots_snapshot(&self) -> Vec<Arc<RootEntry>> {
@@ -247,40 +262,71 @@ impl Sandbox {
             )));
         }
 
+        if raw.contains('\u{FFFD}') {
+            return Err(FsError::InvalidInput(format!(
+                "Path contains unrepresentable UTF-8 replacement character (U+FFFD): {}",
+                raw
+            )));
+        }
+
         // Reject Windows drive-letter paths on POSIX (e.g. C:\Users\...)
         #[cfg(unix)]
         if is_windows_drive_path(raw) {
-            return Err(FsError::AccessDenied(
-                "Access denied - Windows-style path rejected on POSIX".to_string(),
-            ));
+            return Err(FsError::AccessDenied(format!(
+                "Access denied - Windows-style path received on a POSIX host: {}",
+                raw
+            )));
         }
 
         let expanded = expand_tilde(raw);
         let roots = self.roots.read().expect("roots rwlock poisoned");
         if roots.is_empty() {
-            return Err(FsError::AccessDenied(
-                "Access denied - no allowed directories configured".to_string(),
-            ));
+            let cwd = std::env::current_dir()?;
+            let cand = if expanded.is_absolute() {
+                lexical_normalize(&expanded)
+            } else {
+                lexical_normalize(&cwd.join(&expanded))
+            };
+            return Err(FsError::AccessDenied(format!(
+                "Access denied - no allowed directories: the client exposes no valid roots ({})",
+                cand.display()
+            )));
         }
 
-        // Build raw absolute path WITHOUT collapsing `..` yet so POSIX `symlink/..` works accurately!
+        // Preserve trailing slash requirement (POSIX: `file/` must fail with ENOTDIR!)
+        let trailing_slash = raw.len() > 1 && raw.ends_with('/');
+
+        // Resolve relative paths cleanly: try each allowed root in order so multi-root
+        // setups fall through to a later root if an earlier root would escape or not match.
         let raw_abs = if expanded.is_absolute() {
             expanded.clone()
-        } else if roots.len() == 1 {
-            roots[0].canonical_path.join(&expanded)
         } else {
-            let cwd = std::env::current_dir()?;
-            cwd.join(&expanded)
+            let mut chosen: Option<PathBuf> = None;
+            for root in roots.iter() {
+                let joined = root.canonical_path.join(&expanded);
+                let norm = lexical_normalize(&joined);
+                if match_roots(&roots, &norm).is_some() {
+                    if std::fs::symlink_metadata(&norm).is_ok() {
+                        chosen = Some(joined);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen = Some(joined);
+                    }
+                }
+            }
+            chosen.unwrap_or_else(|| roots[0].canonical_path.join(&expanded))
         };
         let lexical_candidate = lexical_normalize(&raw_abs);
 
-        // Quick check: if there are no `..` components, verify lexical containment against allowed roots
+        // Quick lexical check for paths starting completely outside allowed roots with no `..`
         let has_parent_dir = raw_abs
             .components()
             .any(|c| matches!(c, Component::ParentDir));
 
-        let Some((start_root, walk_tail)) = find_walk_start(&roots, &raw_abs, &lexical_candidate, has_parent_dir) else {
-            // If path exists and canonicalizes inside an allowed root (e.g. symlinked ancestor outside)
+        let Some((start_root, mut remaining)) =
+            find_walk_start(&roots, &raw_abs, &lexical_candidate, has_parent_dir)
+        else {
             if let Ok(canon) = std::fs::canonicalize(&lexical_candidate) {
                 if let Some((root, rel)) = match_roots(&roots, &canon) {
                     return build_resolved(root, &rel);
@@ -291,6 +337,10 @@ impl Sandbox {
                 &roots,
             )));
         };
+
+        if trailing_slash {
+            remaining.push_back(WalkStep::RequireDir);
+        }
 
         // Verify the matched allowed root still exists on disk
         if let Err(e) = std::fs::symlink_metadata(&start_root.canonical_path) {
@@ -309,20 +359,26 @@ impl Sandbox {
             ));
         }
 
-        // Walk components TOP-DOWN preserving `..` order so:
-        // 1) Any symlink leaving allowed roots stops IMMEDIATELY without probing outside disk
-        // 2) `symlink_to_subdir/../file` resolves `symlink_to_subdir` first, then applies `..`
-        // 3) `regular_file/../other` returns ENOTDIR (not lexically folded to `other`!)
+        // True POSIX component-by-component walker:
+        // - Does NOT prematurely collapse `..` inside symlink targets!
+        // - Tracks `active_symlink` so dangling targets report the original symlink path.
+        // - Stops without leaking outside ENOENT/ENOTDIR/EACCES/ELOOP whenever a path ends outside allowed roots.
         let mut cur_path = start_root.canonical_path.clone();
-        let mut remaining: std::collections::VecDeque<WalkStep> = walk_tail;
         let mut symlink_hops = 0usize;
+        let mut active_symlink: Option<PathBuf> = None;
+        let mut ever_left_roots = false;
 
         while let Some(step) = remaining.pop_front() {
             match step {
-                WalkStep::Parent => {
-                    // In POSIX, `file/..` requires `cur_path` to be an existing directory!
+                WalkStep::RequireDir => {
                     match std::fs::symlink_metadata(&cur_path) {
                         Ok(m) if !m.is_dir() => {
+                            if match_roots(&roots, &cur_path).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
                             return Err(FsError::PosixIo(format!(
                                 "ENOTDIR: not a directory, lstat '{}'",
                                 cur_path.display()
@@ -331,21 +387,72 @@ impl Sandbox {
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
+                            if match_roots(&roots, &cur_path).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
+                            return Err(format_posix_io(&e, "lstat", &cur_path.to_string_lossy()));
+                        }
+                    }
+                }
+                WalkStep::Parent => {
+                    // Check `cur_path` is a directory before stepping to parent (`file/..` -> ENOTDIR)
+                    match std::fs::symlink_metadata(&cur_path) {
+                        Ok(m) if !m.is_dir() => {
+                            let projected = project_remaining(&cur_path, &remaining, true);
+                            if match_roots(&roots, &cur_path).is_none()
+                                && match_roots(&roots, &projected).is_none()
+                            {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
+                            return Err(FsError::PosixIo(format!(
+                                "ENOTDIR: not a directory, lstat '{}'",
+                                cur_path.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            let projected = project_remaining(&cur_path, &remaining, true);
+                            if match_roots(&roots, &projected).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            if match_roots(&roots, &cur_path).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
                             return Err(format_posix_io(&e, "lstat", &cur_path.to_string_lossy()));
                         }
                     }
                     cur_path.pop();
                     if match_roots(&roots, &cur_path).is_none() {
-                        return Err(FsError::AccessDenied(access_denied_msg(
-                            &lexical_candidate,
-                            &roots,
-                        )));
+                        ever_left_roots = true;
                     }
                 }
                 WalkStep::Normal(seg) => {
-                    // Verify current path is not a regular file when descending into a child
+                    // If `cur_path` is an existing non-directory, descending into `seg` is ENOTDIR
                     if let Ok(cm) = std::fs::symlink_metadata(&cur_path) {
                         if !cm.is_dir() {
+                            let projected = project_remaining(&cur_path.join(&seg), &remaining, false);
+                            if match_roots(&roots, &cur_path).is_none()
+                                && match_roots(&roots, &projected).is_none()
+                            {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
                             return Err(FsError::PosixIo(format!(
                                 "ENOTDIR: not a directory, lstat '{}'",
                                 cur_path.join(&seg).display()
@@ -353,98 +460,224 @@ impl Sandbox {
                         }
                     }
 
-                    let next_path = cur_path.join(&seg);
-                    match std::fs::symlink_metadata(&next_path) {
+                    let mut next_path = cur_path.join(&seg);
+                    let meta_res = std::fs::symlink_metadata(&next_path);
+
+                    // Unicode space separator folding (#1970): if `seg` is missing inside an
+                    // existing allowed directory and contains space characters, match folded names.
+                    let meta_res = match meta_res {
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                && active_symlink.is_none()
+                                && match_roots(&roots, &cur_path).is_some() =>
+                        {
+                            if let Some(seg_str) = seg.to_str() {
+                                if contains_foldable_space(seg_str) {
+                                    match resolve_unicode_space_entry(&cur_path, seg_str)? {
+                                        Some(matched_name) => {
+                                            next_path = cur_path.join(matched_name);
+                                            std::fs::symlink_metadata(&next_path)
+                                        }
+                                        None => meta_res,
+                                    }
+                                } else {
+                                    meta_res
+                                }
+                            } else {
+                                meta_res
+                            }
+                        }
+                        other => other,
+                    };
+
+                    match meta_res {
                         Ok(meta) => {
                             if meta.file_type().is_symlink() {
                                 symlink_hops += 1;
                                 if symlink_hops > 40 {
+                                    if ever_left_roots || match_roots(&roots, &next_path).is_none() {
+                                        return Err(FsError::AccessDenied(access_denied_msg(
+                                            &lexical_candidate,
+                                            &roots,
+                                        )));
+                                    }
                                     return Err(FsError::PosixIo(format!(
                                         "ELOOP: too many symbolic links encountered, lstat '{}'",
                                         next_path.display()
                                     )));
                                 }
-                                let link_target = std::fs::read_link(&next_path).map_err(|e| {
-                                    format_posix_io(&e, "readlink", &next_path.to_string_lossy())
-                                })?;
-                                let target_raw = if link_target.is_absolute() {
-                                    link_target
-                                } else {
-                                    cur_path.join(&link_target)
-                                };
-                                let target_norm = lexical_normalize(&target_raw);
 
-                                // STOP immediately if symlink target leaves allowed directories!
-                                let Some((target_root, target_rel)) =
-                                    match_roots(&roots, &target_norm)
-                                else {
-                                    return Err(FsError::AccessDenied(access_denied_msg(
-                                        &lexical_candidate,
-                                        &roots,
-                                    )));
-                                };
-
-                                // If symlink target inside allowed dirs doesn't exist -> Broken symlink
-                                if let Err(e) = std::fs::symlink_metadata(&target_norm) {
-                                    if e.kind() == std::io::ErrorKind::NotFound {
-                                        return Err(FsError::BrokenSymlink(
-                                            next_path.to_string_lossy().into_owned(),
+                                // If we are already outside allowed roots and hit an outside symlink
+                                // whose remaining path won't climb back in, deny without probing further
+                                let link_target = match std::fs::read_link(&next_path) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        if match_roots(&roots, &next_path).is_none() {
+                                            return Err(FsError::AccessDenied(access_denied_msg(
+                                                &lexical_candidate,
+                                                &roots,
+                                            )));
+                                        }
+                                        return Err(format_posix_io(
+                                            &e,
+                                            "readlink",
+                                            &next_path.to_string_lossy(),
                                         ));
                                     }
-                                    return Err(format_posix_io(
-                                        &e,
-                                        "lstat",
-                                        &next_path.to_string_lossy(),
-                                    ));
+                                };
+
+                                if link_target.to_string_lossy().contains('\u{FFFD}') {
+                                    return Err(FsError::InvalidInput(format!(
+                                        "Symlink target contains unrepresentable UTF-8 replacement character (U+FFFD): {}",
+                                        next_path.display()
+                                    )));
                                 }
 
-                                let target_steps: Vec<WalkStep> = target_rel
-                                    .components()
-                                    .filter_map(|c| match c {
-                                        Component::Normal(s) => {
-                                            Some(WalkStep::Normal(s.to_os_string()))
-                                        }
-                                        Component::ParentDir => Some(WalkStep::Parent),
-                                        _ => None,
-                                    })
-                                    .collect();
+                                if active_symlink.is_none() {
+                                    active_symlink = Some(next_path.clone());
+                                }
+
+                                let link_trailing_slash = {
+                                    let s = link_target.to_string_lossy();
+                                    s.len() > 1 && s.ends_with('/')
+                                };
+
+                                // If an absolute link target starts inside an allowed root, jump directly
+                                // to that root instead of walking `/`, `/private`, etc. (keeps `ever_left_roots` accurate!)
+                                let target_norm_preview = if link_target.is_absolute() {
+                                    lexical_normalize(&link_target)
+                                } else {
+                                    lexical_normalize(&cur_path.join(&link_target))
+                                };
+                                if match_roots(&roots, &target_norm_preview).is_none() {
+                                    ever_left_roots = true;
+                                }
+
+                                let mut target_steps: Vec<WalkStep>;
+                                if link_target.is_absolute() {
+                                    if let Some((t_root, t_rel)) =
+                                        match_roots(&roots, &link_target)
+                                    {
+                                        cur_path = t_root.canonical_path.clone();
+                                        target_steps = t_rel
+                                            .components()
+                                            .filter_map(|c| match c {
+                                                Component::Normal(s) => {
+                                                    Some(WalkStep::Normal(s.to_os_string()))
+                                                }
+                                                Component::ParentDir => Some(WalkStep::Parent),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                    } else {
+                                        cur_path = PathBuf::from("/");
+                                        target_steps = link_target
+                                            .components()
+                                            .filter_map(|c| match c {
+                                                Component::Normal(s) => {
+                                                    Some(WalkStep::Normal(s.to_os_string()))
+                                                }
+                                                Component::ParentDir => Some(WalkStep::Parent),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                    }
+                                } else {
+                                    target_steps = link_target
+                                        .components()
+                                        .filter_map(|c| match c {
+                                            Component::Normal(s) => {
+                                                Some(WalkStep::Normal(s.to_os_string()))
+                                            }
+                                            Component::ParentDir => Some(WalkStep::Parent),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                }
+                                if link_trailing_slash {
+                                    target_steps.push(WalkStep::RequireDir);
+                                }
+
                                 for s in target_steps.into_iter().rev() {
                                     remaining.push_front(s);
                                 }
-                                cur_path = target_root.canonical_path.clone();
+
+                                // Fast escape check for absolute targets with no `..` remaining
+                                if link_target.is_absolute() {
+                                    let proj = project_remaining(&cur_path, &remaining, false);
+                                    if !remaining.iter().any(|s| matches!(s, WalkStep::Parent))
+                                        && match_roots(&roots, &proj).is_none()
+                                    {
+                                        return Err(FsError::AccessDenied(access_denied_msg(
+                                            &lexical_candidate,
+                                            &roots,
+                                        )));
+                                    }
+                                }
                             } else {
                                 cur_path = next_path;
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            // If remaining has `..` after a non-existent segment, we still check boundaries
+                            // If this missing path is outside allowed roots (and doesn't climb back in),
+                            // NEVER leak ENOENT or Broken symlink — always return Access denied!
+                            let projected = project_remaining(&next_path, &remaining, false);
+                            if match_roots(&roots, &projected).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
+
+                            // If we got here by dereferencing a symlink whose target doesn't exist
+                            // inside allowed roots, report Broken symlink!
+                            if let Some(ref sym) = active_symlink {
+                                // Only if no `..` remains that could resolve away from this missing segment
+                                if !remaining.iter().any(|s| matches!(s, WalkStep::Parent)) {
+                                    return Err(FsError::BrokenSymlink(
+                                        sym.to_string_lossy().into_owned(),
+                                    ));
+                                }
+                            }
+
                             let rest_has_parent =
                                 remaining.iter().any(|s| matches!(s, WalkStep::Parent));
                             if rest_has_parent {
-                                // Continue lexical resolution for missing tail
                                 cur_path = next_path;
                                 continue;
                             }
-                            if for_write && require_parent && !remaining.is_empty() {
+
+                            let remaining_normals: Vec<&std::ffi::OsStr> = remaining
+                                .iter()
+                                .filter_map(|s| match s {
+                                    WalkStep::Normal(o) => Some(o.as_os_str()),
+                                    _ => None,
+                                })
+                                .collect();
+
+                            if for_write && require_parent && !remaining_normals.is_empty() {
                                 let mut missing_parent = next_path.clone();
-                                for extra in remaining.iter().take(remaining.len() - 1) {
-                                    if let WalkStep::Normal(s) = extra {
-                                        missing_parent.push(s);
-                                    }
+                                for extra in &remaining_normals[..remaining_normals.len() - 1] {
+                                    missing_parent.push(extra);
                                 }
                                 return Err(FsError::ParentNotFound(
                                     missing_parent.to_string_lossy().into_owned(),
                                 ));
                             }
+
                             cur_path = next_path;
-                            while let Some(rest_step) = remaining.pop_front() {
-                                if let WalkStep::Normal(s) = rest_step {
-                                    cur_path.push(s);
-                                }
+                            for extra in remaining_normals {
+                                cur_path.push(extra);
                             }
                             break;
                         }
                         Err(e) => {
+                            if match_roots(&roots, &next_path).is_none() {
+                                return Err(FsError::AccessDenied(access_denied_msg(
+                                    &lexical_candidate,
+                                    &roots,
+                                )));
+                            }
                             return Err(format_posix_io(
                                 &e,
                                 "lstat",
@@ -469,6 +702,74 @@ impl Sandbox {
 enum WalkStep {
     Normal(std::ffi::OsString),
     Parent,
+    RequireDir,
+}
+
+fn project_remaining(
+    base: &Path,
+    remaining: &std::collections::VecDeque<WalkStep>,
+    pop_one: bool,
+) -> PathBuf {
+    let mut p = base.to_path_buf();
+    if pop_one {
+        p.pop();
+    }
+    for step in remaining {
+        match step {
+            WalkStep::Normal(s) => p.push(s),
+            WalkStep::Parent => {
+                p.push("..");
+            }
+            WalkStep::RequireDir => {}
+        }
+    }
+    lexical_normalize(&p)
+}
+
+fn contains_foldable_space(s: &str) -> bool {
+    s.chars().any(is_unicode_space_separator)
+}
+
+fn is_unicode_space_separator(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+fn fold_unicode_spaces(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_unicode_space_separator(c) { ' ' } else { c })
+        .collect()
+}
+
+fn resolve_unicode_space_entry(dir: &Path, wanted: &str) -> FsResult<Option<std::ffi::OsString>> {
+    let wanted_folded = fold_unicode_spaces(wanted);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let mut matches = Vec::new();
+    for entry in rd.flatten() {
+        let os_name = entry.file_name();
+        if let Some(name_str) = os_name.to_str() {
+            if fold_unicode_spaces(name_str) == wanted_folded {
+                matches.push(os_name);
+            }
+        }
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.remove(0))),
+        _ => Err(FsError::InvalidInput(format!(
+            "Ambiguous Unicode path component: {}",
+            wanted
+        ))),
+    }
 }
 
 fn find_walk_start(

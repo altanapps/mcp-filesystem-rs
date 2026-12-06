@@ -137,7 +137,7 @@ pub fn format_directory_list_with_sizes(entries: &[DirEntryInfo], sort_by: &str)
         .map(|e| {
             if e.is_dir {
                 total_dirs += 1;
-                format!("[DIR] {:<30}", e.name)
+                format!("[DIR] {:<30} ", e.name)
             } else {
                 total_files += 1;
                 match e.size {
@@ -186,7 +186,8 @@ pub fn directory_tree(
     }
 
     let resolved = sandbox.resolve(path)?;
-    let excludes = build_globset(exclude_patterns)?;
+    let (excludes_all, excludes_dirs_only) =
+        crate::ops::search::build_exclude_matchers(exclude_patterns)?;
 
     let mut count = 0usize;
     let mut truncated = false;
@@ -195,7 +196,8 @@ pub fn directory_tree(
         &resolved.root.dir,
         resolved.cap_path(),
         Path::new(""),
-        &excludes,
+        &excludes_all,
+        &excludes_dirs_only,
         0,
         max_depth,
         max_entries,
@@ -216,7 +218,8 @@ fn build_tree_recursive(
     dir: &Dir,
     cap_path: &Path,
     rel_display: &Path,
-    excludes: &GlobSet,
+    excludes_all: &GlobSet,
+    excludes_dirs_only: &GlobSet,
     depth: usize,
     max_depth: usize,
     max_entries: usize,
@@ -264,7 +267,7 @@ fn build_tree_recursive(
             rel_display.join(&name)
         };
 
-        if excludes.is_match(&child_rel) {
+        if excludes_all.is_match(&child_rel) || (is_dir && excludes_dirs_only.is_match(&child_rel)) {
             continue;
         }
 
@@ -288,7 +291,8 @@ fn build_tree_recursive(
                     dir,
                     &child_cap,
                     &child_rel,
-                    excludes,
+                    excludes_all,
+                    excludes_dirs_only,
                     depth + 1,
                     max_depth,
                     max_entries,
