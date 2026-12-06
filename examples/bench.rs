@@ -98,7 +98,7 @@ fn main() {
     let search_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 30, "search_files", || {
         json!({
             "path": root.to_string_lossy(),
-            "pattern": "*file_007.rs"
+            "pattern": "**/*file_007.rs"
         })
     });
     print_row("search_files (2,000 files, parallel)", &search_samples);

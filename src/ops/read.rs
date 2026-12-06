@@ -52,16 +52,38 @@ pub fn read_text_file(
     }
     if opts.head.is_some() && opts.tail.is_some() {
         return Err(FsError::InvalidInput(
-            "Cannot specify both 'head' and 'tail' parameters simultaneously".to_string(),
+            "Cannot specify both head and tail parameters simultaneously".to_string(),
         ));
     }
 
     let resolved = sandbox.resolve(path)?;
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
+
+    // Stat BEFORE open to avoid blocking on FIFOs and to return exact ENOENT / EISDIR errors
+    let meta = resolved
+        .root
+        .dir
+        .symlink_metadata(resolved.cap_path())
+        .map_err(|e| map_cap_io_err(e, "lstat", &abs_display))?;
+
+    if meta.is_dir() {
+        return Err(FsError::PosixIo(format!(
+            "EISDIR: illegal operation on a directory, read '{}'",
+            abs_display
+        )));
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidInput(format!(
+            "Refusing to read non-regular file: {}",
+            abs_display
+        )));
+    }
+
     let file = resolved
         .root
         .dir
         .open(resolved.cap_path())
-        .map_err(|e| map_cap_io_err(e, path))?;
+        .map_err(|e| map_cap_io_err(e, "open", &abs_display))?;
 
     if let Some(n) = opts.head {
         return read_head_lines(file, n, sandbox.max_read_bytes(), cancel);
@@ -75,7 +97,6 @@ pub fn read_text_file(
         return read_line_range(file, start, limit, sandbox.max_read_bytes(), cancel);
     }
 
-    let meta = file.metadata()?;
     let size = meta.len();
     if size > sandbox.max_read_bytes() {
         return Err(FsError::LimitExceeded(format!(
@@ -88,7 +109,9 @@ pub fn read_text_file(
 
     let mut buf = Vec::with_capacity(size as usize);
     let mut reader = file;
-    reader.read_to_end(&mut buf)?;
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| map_cap_io_err(e, "read", &abs_display))?;
     let bytes_read = buf.len() as u64;
     let content = String::from_utf8(buf).map_err(|_| {
         FsError::InvalidInput(format!(
@@ -116,7 +139,7 @@ fn read_head_lines(
         });
     }
     let mut reader = BufReader::new(file);
-    let mut out = String::new();
+    let mut lines: Vec<String> = Vec::with_capacity(num_lines.min(1024));
     let mut line = String::new();
     let mut total_bytes: u64 = 0;
 
@@ -136,19 +159,14 @@ fn read_head_lines(
                 max_bytes
             )));
         }
-        out.push_str(&line);
-    }
-
-    // Strip single trailing newline to match standard head output style
-    if out.ends_with('\n') {
-        out.pop();
-        if out.ends_with('\r') {
-            out.pop();
-        }
+        // Normalize both LF and CRLF line endings cleanly (#5187)
+        let stripped = line.trim_end_matches('\n');
+        let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+        lines.push(stripped.to_string());
     }
 
     Ok(ReadTextOutput {
-        content: out,
+        content: lines.join("\n"),
         bytes_read: total_bytes,
     })
 }
@@ -167,7 +185,7 @@ fn read_line_range(
         });
     }
     let mut reader = BufReader::new(file);
-    let mut out = String::new();
+    let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     let mut current_line = 0usize;
     let mut collected = 0usize;
@@ -193,28 +211,23 @@ fn read_line_range(
                 max_bytes
             )));
         }
-        out.push_str(&line);
+        let stripped = line.trim_end_matches('\n');
+        let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+        lines.push(stripped.to_string());
         collected += 1;
         if collected >= limit_lines {
             break;
         }
     }
 
-    if out.ends_with('\n') {
-        out.pop();
-        if out.ends_with('\r') {
-            out.pop();
-        }
-    }
-
     Ok(ReadTextOutput {
-        content: out,
+        content: lines.join("\n"),
         bytes_read,
     })
 }
 
 /// Memory-efficient backwards chunk reader for `tail`. Reads 8 KiB chunks from EOF
-/// without loading the whole file into memory.
+/// and normalizes CRLF -> LF (including CRLF pairs split across chunk boundaries).
 fn read_tail_lines(
     mut file: cap_std::fs::File,
     num_lines: usize,
@@ -262,7 +275,6 @@ fn read_tail_lines(
             )));
         }
 
-        // Count newlines backwards; ignore a single final trailing '\n' at EOF
         let mut iter_end = chunk.len();
         if !ignored_trailing_newline && pos + read_len as u64 == file_size {
             ignored_trailing_newline = true;
@@ -286,7 +298,7 @@ fn read_tail_lines(
         combined.extend_from_slice(&c);
     }
 
-    // Trim trailing newline at EOF if present
+    // Trim single trailing newline at EOF if present
     if combined.last() == Some(&b'\n') {
         combined.pop();
         if combined.last() == Some(&b'\r') {
@@ -307,7 +319,8 @@ fn read_tail_lines(
         }
     }
 
-    let content = String::from_utf8_lossy(&combined[slice_start..]).into_owned();
+    let raw_str = String::from_utf8_lossy(&combined[slice_start..]);
+    let content = raw_str.replace("\r\n", "\n");
     Ok(ReadTextOutput {
         content,
         bytes_read: total_read,
@@ -325,13 +338,28 @@ pub fn read_media_file(
     }
 
     let resolved = sandbox.resolve(path)?;
-    let mut file = resolved
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
+
+    let meta = resolved
         .root
         .dir
-        .open(resolved.cap_path())
-        .map_err(|e| map_cap_io_err(e, path))?;
+        .symlink_metadata(resolved.cap_path())
+        .map_err(|e| map_cap_io_err(e, "lstat", &abs_display))?;
 
-    let size = file.metadata()?.len();
+    if meta.is_dir() {
+        return Err(FsError::PosixIo(format!(
+            "EISDIR: illegal operation on a directory, read '{}'",
+            abs_display
+        )));
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidInput(format!(
+            "Refusing to read non-regular file: {}",
+            abs_display
+        )));
+    }
+
+    let size = meta.len();
     if size > sandbox.max_read_bytes() {
         return Err(FsError::LimitExceeded(format!(
             "Media file '{}' is {} bytes, exceeding max_read_bytes ({})",
@@ -341,8 +369,15 @@ pub fn read_media_file(
         )));
     }
 
+    let mut file = resolved
+        .root
+        .dir
+        .open(resolved.cap_path())
+        .map_err(|e| map_cap_io_err(e, "open", &abs_display))?;
+
     let mut buf = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut buf)?;
+    file.read_to_end(&mut buf)
+        .map_err(|e| map_cap_io_err(e, "read", &abs_display))?;
     let bytes_read = buf.len() as u64;
     let mime_type = detect_mime_type(&resolved.abs_path).to_string();
     let data_base64 = BASE64.encode(&buf);

@@ -12,8 +12,8 @@ use crate::cancel::CancelToken;
 use crate::error::FsError;
 use crate::metrics::MetricsRegistry;
 use crate::ops::dir::{
-    directory_tree, format_directory_list, format_directory_list_with_sizes, get_file_info,
-    list_directory,
+    directory_tree, format_directory_list, format_directory_list_with_sizes, format_file_info,
+    get_file_info, list_directory,
 };
 use crate::ops::grep::{GrepOptions, grep_files};
 use crate::ops::read::{
@@ -24,13 +24,15 @@ use crate::ops::write::{
     EditOperation, append_file, copy_file, create_directory, edit_file, move_file, write_file,
 };
 use crate::protocol::{
-    CallToolResult, DEFAULT_PROTOCOL_VERSION, JsonRpcMessage, JsonRpcResponse,
-    JsonRpcServerRequest, ToolAnnotations, ToolContent, ToolDefinition,
+    CallToolResult, DEFAULT_PROTOCOL_VERSION, EmbeddedBlobResource, JSON_SCHEMA_2020_12,
+    JsonRpcMessage, JsonRpcResponse, JsonRpcServerRequest, ToolAnnotations, ToolContent,
+    ToolDefinition,
 };
+use crate::resources::{handle_read_resource, list_resource_templates, list_resources};
 use crate::sandbox::Sandbox;
 use crate::transport::Transport;
 
-/// Tracks pending server-initiated `roots/list` refreshes so in-flight tool calls
+/// Tracks pending server-initiated `roots/list` refreshes so in-flight tool/resource calls
 /// wait for the newest roots list before validating paths.
 struct RootsSyncState {
     generation: u64,
@@ -57,7 +59,6 @@ impl RootsBarrier {
         }
     }
 
-    /// Begin a new `roots/list` refresh, returning the server request ID to send.
     fn begin_refresh(&self) -> String {
         let mut st = self.state.lock().expect("roots barrier mutex poisoned");
         st.generation += 1;
@@ -68,8 +69,6 @@ impl RootsBarrier {
         req_id
     }
 
-    /// Handle a client JSON-RPC response if its ID matches a server-initiated `roots/list` request.
-    /// Returns `true` if the message was consumed as a roots response.
     fn try_complete_response(&self, msg: &JsonRpcMessage, sandbox: &Sandbox) -> bool {
         let Some(ref id_val) = msg.id else {
             return false;
@@ -111,13 +110,11 @@ impl RootsBarrier {
         true
     }
 
-    /// Wait until any pending `roots/list` refresh settles (bounded by timeout).
     fn wait_settled(&self) {
         let mut st = self.state.lock().expect("roots barrier mutex poisoned");
         let deadline = Instant::now() + Duration::from_secs(5);
         while st.pending_request_id.is_some() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                // Release barrier on timeout so a non-responsive client cannot deadlock forever
                 st.pending_request_id = None;
                 st.pending_generation = None;
                 break;
@@ -160,8 +157,6 @@ impl McpServer {
     }
 
     /// Run the MCP server loop over a bidirectional transport (e.g. `stdio`) until EOF.
-    /// Tool calls execute concurrently on background worker threads so slow operations
-    /// never block fast reads, `notifications/cancelled`, or `roots/list` responses.
     pub fn run<T: Transport>(&self, transport: T) -> io::Result<()> {
         let (mut reader, mut writer) = transport.split();
         let (out_tx, out_rx) = mpsc::channel::<String>();
@@ -239,7 +234,6 @@ impl McpServer {
                     }
                 }
                 "notifications/roots/list_changed" => {
-                    // Support both inline roots push (convenience) and standard server->client `roots/list` pull
                     if let Some(roots_arr) = msg
                         .params
                         .as_ref()
@@ -270,6 +264,32 @@ impl McpServer {
                         let tools = visible_tool_definitions(self.sandbox.is_global_read_only());
                         send_response(&out_tx, JsonRpcResponse::ok(id, json!({ "tools": tools })));
                     }
+                }
+                "resources/list" => {
+                    if let Some(id) = msg.id {
+                        send_response(&out_tx, JsonRpcResponse::ok(id, list_resources()));
+                    }
+                }
+                "resources/templates/list" => {
+                    if let Some(id) = msg.id {
+                        send_response(&out_tx, JsonRpcResponse::ok(id, list_resource_templates()));
+                    }
+                }
+                "resources/read" => {
+                    let Some(id) = msg.id else {
+                        continue;
+                    };
+                    let sandbox = Arc::clone(&self.sandbox);
+                    let barrier = Arc::clone(&roots_barrier);
+                    let tx = out_tx.clone();
+                    let params = msg.params;
+                    workers.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
+                    let handle = thread::spawn(move || {
+                        barrier.wait_settled();
+                        let resp = handle_read_resource(&sandbox, id, params.as_ref());
+                        send_response(&tx, resp);
+                    });
+                    workers.push(handle);
                 }
                 "tools/call" => {
                     let Some(id) = msg.id else {
@@ -320,7 +340,6 @@ impl McpServer {
             }
         }
 
-        // Wait for any in-flight tool workers before closing the output channel
         for handle in workers {
             let _ = handle.join();
         }
@@ -330,7 +349,6 @@ impl McpServer {
     }
 
     /// Process a single stateless JSON-RPC message (used by Streamable HTTP transport).
-    /// Returns `Ok(None)` for pure notifications (which HTTP answers with `202 Accepted`).
     pub fn handle_stateless_value(&self, value: Value) -> Option<JsonRpcResponse> {
         let msg: JsonRpcMessage = match serde_json::from_value(value) {
             Ok(m) => m,
@@ -356,6 +374,13 @@ impl McpServer {
                 let tools = visible_tool_definitions(self.sandbox.is_global_read_only());
                 JsonRpcResponse::ok(id, json!({ "tools": tools }))
             }),
+            "resources/list" => msg.id.map(|id| JsonRpcResponse::ok(id, list_resources())),
+            "resources/templates/list" => msg
+                .id
+                .map(|id| JsonRpcResponse::ok(id, list_resource_templates())),
+            "resources/read" => msg
+                .id
+                .map(|id| handle_read_resource(&self.sandbox, id, msg.params.as_ref())),
             "tools/call" => msg.id.map(|id| {
                 let params = msg.params.unwrap_or(Value::Null);
                 handle_tool_call(&self.sandbox, &self.metrics, id, params, &CancelToken::new())
@@ -389,7 +414,10 @@ fn build_initialize_response(id: Value, params: Option<&Value>) -> JsonRpcRespon
             "protocolVersion": requested_version,
             "capabilities": {
                 "tools": {
-                    "listChanged": false
+                    "listChanged": true
+                },
+                "resources": {
+                    "listChanged": true
                 }
             },
             "serverInfo": {
@@ -420,6 +448,30 @@ fn id_key(id: &Value) -> String {
     }
 }
 
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "read_text_file"
+            | "read_media_file"
+            | "read_multiple_files"
+            | "write_file"
+            | "append_file"
+            | "edit_file"
+            | "create_directory"
+            | "list_directory"
+            | "list_directory_with_sizes"
+            | "directory_tree"
+            | "move_file"
+            | "copy_file"
+            | "search_files"
+            | "get_file_info"
+            | "list_allowed_directories"
+            | "grep_files"
+            | "get_metrics"
+    )
+}
+
 fn handle_tool_call(
     sandbox: &Sandbox,
     metrics: &MetricsRegistry,
@@ -430,6 +482,12 @@ fn handle_tool_call(
     let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
         return JsonRpcResponse::err(id, -32602, "Missing required parameter 'name'");
     };
+
+    // Unknown tools (or withheld write tools in global read-only mode) must reject with JSON-RPC -32602
+    if !is_known_tool(name) {
+        return JsonRpcResponse::err(id, -32602, format!("Tool {} not found", name));
+    }
+
     let arguments = params
         .get("arguments")
         .cloned()
@@ -486,7 +544,7 @@ fn dispatch_tool(
                 offset_line: Option<usize>,
                 limit_lines: Option<usize>,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = read_text_file(
                 sandbox,
                 &a.path,
@@ -505,22 +563,35 @@ fn dispatch_tool(
             struct Args {
                 path: String,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = read_media_file(sandbox, &a.path, cancel)?;
-            let content = if out.mime_type.starts_with("audio/") {
+            let resolved = sandbox.resolve(&a.path)?;
+            let content = if out.mime_type.starts_with("image/") {
+                ToolContent::Image {
+                    data: out.data_base64,
+                    mime_type: out.mime_type,
+                }
+            } else if out.mime_type.starts_with("audio/") {
                 ToolContent::Audio {
                     data: out.data_base64,
                     mime_type: out.mime_type,
                 }
             } else {
-                ToolContent::Image {
-                    data: out.data_base64,
-                    mime_type: out.mime_type,
+                ToolContent::Resource {
+                    resource: EmbeddedBlobResource {
+                        uri: crate::sandbox::path_to_file_url(&resolved.abs_path),
+                        mime_type: out.mime_type,
+                        blob: out.data_base64,
+                    },
                 }
             };
+            let structured = serde_json::to_value(&content)
+                .ok()
+                .map(|c| json!({ "content": [c] }));
             Ok((
                 CallToolResult {
                     content: vec![content],
+                    structured_content: structured,
                     is_error: None,
                 },
                 out.bytes_read,
@@ -531,7 +602,13 @@ fn dispatch_tool(
             struct Args {
                 paths: Vec<String>,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
+            if a.paths.is_empty() {
+                return Err(FsError::ValidationError(format!(
+                    "Invalid arguments for tool {}: 'paths' must contain at least 1 entry",
+                    name
+                )));
+            }
             let results = read_multiple_files(sandbox, &a.paths, cancel)?;
             let mut total_bytes = 0u64;
             let formatted: Vec<String> = results
@@ -552,10 +629,10 @@ fn dispatch_tool(
                 path: String,
                 content: String,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = write_file(sandbox, &a.path, &a.content, cancel)?;
             Ok((
-                CallToolResult::text(format!("Successfully wrote to {}", out.path.display())),
+                CallToolResult::text(format!("Successfully wrote to {}", a.path)),
                 out.bytes_written,
             ))
         }
@@ -565,13 +642,10 @@ fn dispatch_tool(
                 path: String,
                 content: String,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = append_file(sandbox, &a.path, &a.content, cancel)?;
             Ok((
-                CallToolResult::text(format!(
-                    "Successfully appended to {}",
-                    out.path.display()
-                )),
+                CallToolResult::text(format!("Successfully appended to {}", a.path)),
                 out.bytes_written,
             ))
         }
@@ -583,7 +657,7 @@ fn dispatch_tool(
                 #[serde(rename = "dryRun", default)]
                 dry_run: bool,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = edit_file(sandbox, &a.path, &a.edits, a.dry_run, cancel)?;
             Ok((CallToolResult::text(out.diff), out.bytes_written))
         }
@@ -592,13 +666,10 @@ fn dispatch_tool(
             struct Args {
                 path: String,
             }
-            let a: Args = parse_args(args)?;
-            let created = create_directory(sandbox, &a.path, cancel)?;
+            let a: Args = parse_args(name, args)?;
+            let _created = create_directory(sandbox, &a.path, cancel)?;
             Ok((
-                CallToolResult::text(format!(
-                    "Successfully created directory {}",
-                    created.display()
-                )),
+                CallToolResult::text(format!("Successfully created directory {}", a.path)),
                 0,
             ))
         }
@@ -607,7 +678,7 @@ fn dispatch_tool(
             struct Args {
                 path: String,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let entries = list_directory(sandbox, &a.path, cancel)?;
             let text = format_directory_list(&entries);
             let bytes = text.len() as u64;
@@ -623,7 +694,13 @@ fn dispatch_tool(
             fn default_sort_by() -> String {
                 "name".to_string()
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
+            if a.sort_by != "name" && a.sort_by != "size" {
+                return Err(FsError::ValidationError(format!(
+                    "Invalid arguments for tool {}: sortBy must be 'name' or 'size'",
+                    name
+                )));
+            }
             let entries = list_directory(sandbox, &a.path, cancel)?;
             let text = format_directory_list_with_sizes(&entries, &a.sort_by);
             let bytes = text.len() as u64;
@@ -635,23 +712,27 @@ fn dispatch_tool(
                 path: String,
                 #[serde(rename = "excludePatterns", default)]
                 exclude_patterns: Vec<String>,
-                #[serde(alias = "maxDepth", default = "default_max_depth")]
-                depth: usize,
+                #[serde(alias = "maxDepth")]
+                depth: Option<usize>,
                 #[serde(rename = "maxEntries", default = "default_max_entries")]
                 max_entries: usize,
-            }
-            fn default_max_depth() -> usize {
-                10
             }
             fn default_max_entries() -> usize {
                 1000
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
+            if a.depth == Some(0) {
+                return Err(FsError::ValidationError(format!(
+                    "Invalid arguments for tool {}: depth must be a positive integer (>= 1)",
+                    name
+                )));
+            }
+            let effective_depth = a.depth.unwrap_or(usize::MAX);
             let tree = directory_tree(
                 sandbox,
                 &a.path,
                 &a.exclude_patterns,
-                a.depth.max(1),
+                effective_depth,
                 a.max_entries,
                 cancel,
             )?;
@@ -666,13 +747,12 @@ fn dispatch_tool(
                 source: String,
                 destination: String,
             }
-            let a: Args = parse_args(args)?;
-            let (src, dst) = move_file(sandbox, &a.source, &a.destination, cancel)?;
+            let a: Args = parse_args(name, args)?;
+            let _ = move_file(sandbox, &a.source, &a.destination, cancel)?;
             Ok((
                 CallToolResult::text(format!(
                     "Successfully moved {} to {}",
-                    src.display(),
-                    dst.display()
+                    a.source, a.destination
                 )),
                 0,
             ))
@@ -683,13 +763,12 @@ fn dispatch_tool(
                 source: String,
                 destination: String,
             }
-            let a: Args = parse_args(args)?;
-            let (src, dst, copied) = copy_file(sandbox, &a.source, &a.destination, cancel)?;
+            let a: Args = parse_args(name, args)?;
+            let (_, _, copied) = copy_file(sandbox, &a.source, &a.destination, cancel)?;
             Ok((
                 CallToolResult::text(format!(
                     "Successfully copied {} to {}",
-                    src.display(),
-                    dst.display()
+                    a.source, a.destination
                 )),
                 copied,
             ))
@@ -714,7 +793,9 @@ fn dispatch_tool(
             fn default_max_results() -> usize {
                 500
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
+            let pattern_display = a.pattern.clone();
+            let path_display = a.path.clone();
             let out = search_files(
                 sandbox,
                 &a.path,
@@ -728,7 +809,10 @@ fn dispatch_tool(
                 cancel,
             )?;
             let text = if out.matches.is_empty() {
-                "No matches found".to_string()
+                format!(
+                    "No matches found for pattern '{}' in {}",
+                    pattern_display, path_display
+                )
             } else if out.truncated {
                 format!(
                     "{}\n\n[Truncated at {} results; scanned {} entries]",
@@ -770,7 +854,7 @@ fn dispatch_tool(
             fn default_max_matches() -> usize {
                 200
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let out = grep_files(
                 sandbox,
                 &a.path,
@@ -796,10 +880,9 @@ fn dispatch_tool(
             struct Args {
                 path: String,
             }
-            let a: Args = parse_args(args)?;
+            let a: Args = parse_args(name, args)?;
             let info = get_file_info(sandbox, &a.path, cancel)?;
-            let text = serde_json::to_string_pretty(&info)
-                .map_err(|e| FsError::InvalidInput(e.to_string()))?;
+            let text = format_file_info(&info);
             let bytes = text.len() as u64;
             Ok((CallToolResult::text(text), bytes))
         }
@@ -820,16 +903,17 @@ fn dispatch_tool(
             let bytes = text.len() as u64;
             Ok((CallToolResult::text(text), bytes))
         }
-        unknown => Err(FsError::InvalidInput(format!(
-            "Unknown tool: '{}'",
-            unknown
-        ))),
+        unknown => Err(FsError::InvalidInput(format!("Tool {} not found", unknown))),
     }
 }
 
-fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, FsError> {
-    serde_json::from_value(value)
-        .map_err(|e| FsError::InvalidInput(format!("Invalid arguments: {}", e)))
+fn parse_args<T: for<'de> Deserialize<'de>>(tool_name: &str, value: Value) -> Result<T, FsError> {
+    serde_json::from_value(value).map_err(|e| {
+        FsError::ValidationError(format!(
+            "Invalid arguments for tool {}: {}",
+            tool_name, e
+        ))
+    })
 }
 
 pub fn visible_tool_definitions(read_only: bool) -> Vec<ToolDefinition> {
@@ -843,73 +927,174 @@ pub fn visible_tool_definitions(read_only: bool) -> Vec<ToolDefinition> {
     }
 }
 
+fn text_output_schema() -> Value {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "properties": {
+            "content": { "type": "string" }
+        },
+        "required": ["content"]
+    })
+}
+
+fn media_output_schema() -> Value {
+    json!({
+        "$schema": JSON_SCHEMA_2020_12,
+        "type": "object",
+        "properties": {
+            "content": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "const": "image" },
+                                "data": { "type": "string" },
+                                "mimeType": { "type": "string" }
+                            },
+                            "required": ["type", "data", "mimeType"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "const": "audio" },
+                                "data": { "type": "string" },
+                                "mimeType": { "type": "string" }
+                            },
+                            "required": ["type", "data", "mimeType"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "const": "resource" },
+                                "resource": {
+                                    "type": "object",
+                                    "properties": {
+                                        "uri": { "type": "string" },
+                                        "mimeType": { "type": "string" },
+                                        "blob": { "type": "string" }
+                                    },
+                                    "required": ["uri", "mimeType", "blob"]
+                                }
+                            },
+                            "required": ["type", "resource"]
+                        }
+                    ]
+                }
+            }
+        }
+    })
+}
+
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations {
         read_only_hint: true,
+        idempotent_hint: true,
+        destructive_hint: false,
+        open_world_hint: false,
     };
-    let rw = ToolAnnotations {
+    let rw_idempotent_destructive = ToolAnnotations {
         read_only_hint: false,
+        idempotent_hint: true,
+        destructive_hint: true,
+        open_world_hint: false,
     };
+    let rw_append = ToolAnnotations {
+        read_only_hint: false,
+        idempotent_hint: false,
+        destructive_hint: false,
+        open_world_hint: false,
+    };
+    let rw_non_idempotent_destructive = ToolAnnotations {
+        read_only_hint: false,
+        idempotent_hint: false,
+        destructive_hint: true,
+        open_world_hint: false,
+    };
+    let rw_idempotent_safe = ToolAnnotations {
+        read_only_hint: false,
+        idempotent_hint: true,
+        destructive_hint: false,
+        open_world_hint: false,
+    };
+
+    let out_text = text_output_schema();
 
     vec![
         ToolDefinition {
-            name: "read_text_file",
-            description: "Read contents of a text file inside allowed directories. Supports optional 'head', 'tail' (backwards chunked), or 1-indexed line range ('offset_line'/'limit_lines').",
+            name: "read_file",
+            title: "Read File",
+            description: "Read the complete contents of a file as text (deprecated alias for read_text_file).",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "head": { "type": "integer", "minimum": 0, "description": "Read only the first N lines" },
+                    "tail": { "type": "integer", "minimum": 0 },
+                    "head": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["path"]
+            }),
+            output_schema: out_text.clone(),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: "read_text_file",
+            title: "Read Text File",
+            description: "Read contents of a text file inside allowed directories. Supports optional 'head', 'tail' (backwards chunked), or 1-indexed line range ('offset_line'/'limit_lines').",
+            input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
                     "tail": { "type": "integer", "minimum": 0, "description": "Read only the last N lines" },
+                    "head": { "type": "integer", "minimum": 0, "description": "Read only the first N lines" },
                     "offset_line": { "type": "integer", "minimum": 1, "description": "1-indexed start line" },
                     "limit_lines": { "type": "integer", "minimum": 0, "description": "Max lines to read from offset_line" }
                 },
                 "required": ["path"]
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: "read_file",
-            description: "Alias for read_text_file for backwards compatibility with older MCP clients.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "head": { "type": "integer", "minimum": 0 },
-                    "tail": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["path"]
-            }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "read_media_file",
+            title: "Read Media File",
             description: "Read an image, audio, or binary file and return base64 data with detected MIME type.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
             }),
+            output_schema: media_output_schema(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "read_multiple_files",
+            title: "Read Multiple Files",
             description: "Read the contents of multiple text files simultaneously. Failed reads report per-file errors without aborting the batch.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
-                    "paths": { "type": "array", "items": { "type": "string" } }
+                    "paths": { "type": "array", "minItems": 1, "items": { "type": "string" } }
                 },
                 "required": ["paths"]
             }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "write_file",
+            title: "Write File",
             description: "Atomically create or overwrite a file (temp file + rename, optional --fsync) inside an allowed writable directory.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -917,12 +1102,15 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "content"]
             }),
-            annotations: rw.clone(),
+            output_schema: out_text.clone(),
+            annotations: rw_idempotent_destructive,
         },
         ToolDefinition {
             name: "append_file",
+            title: "Append File",
             description: "Append text verbatim to a file inside an allowed writable directory, creating the file if it does not exist. No newline is added automatically.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -930,12 +1118,15 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "content"]
             }),
-            annotations: rw.clone(),
+            output_schema: out_text.clone(),
+            annotations: rw_append,
         },
         ToolDefinition {
             name: "edit_file",
+            title: "Edit File",
             description: "Make selective line-based edits to a text file with exact and whitespace-normalized matching, returning a git-style unified diff.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -954,36 +1145,45 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "edits"]
             }),
-            annotations: rw.clone(),
+            output_schema: out_text.clone(),
+            annotations: rw_non_idempotent_destructive.clone(),
         },
         ToolDefinition {
             name: "create_directory",
+            title: "Create Directory",
             description: "Create a directory (and any missing parent directories) inside an allowed writable directory.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
             }),
-            annotations: rw.clone(),
+            output_schema: out_text.clone(),
+            annotations: rw_idempotent_safe.clone(),
         },
         ToolDefinition {
             name: "list_directory",
+            title: "List Directory",
             description: "List files and subdirectories in a directory with [FILE]/[DIR] prefixes.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
             }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "list_directory_with_sizes",
+            title: "List Directory with Sizes",
             description: "List directory contents with human-readable file sizes and summary totals, sorted by name or size.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -991,28 +1191,34 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "directory_tree",
+            title: "Directory Tree",
             description: "Return a bounded recursive JSON tree of files and directories with optional glob exclusions and depth limit.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "excludePatterns": { "type": "array", "items": { "type": "string" }, "default": [] },
-                    "depth": { "type": "integer", "minimum": 1, "default": 10, "description": "How many levels to descend (1 lists immediate entries; also accepted as maxDepth)" },
+                    "depth": { "type": "integer", "exclusiveMinimum": 0, "description": "How many levels to descend (1 lists immediate entries; also accepted as maxDepth)" },
                     "maxDepth": { "type": "integer", "minimum": 1, "description": "Alias for depth" },
                     "maxEntries": { "type": "integer", "minimum": 1, "default": 1000 }
                 },
                 "required": ["path"]
             }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "move_file",
+            title: "Move File",
             description: "Move or rename a file or directory within allowed writable directories.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "source": { "type": "string" },
@@ -1020,12 +1226,15 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["source", "destination"]
             }),
-            annotations: rw.clone(),
+            output_schema: out_text.clone(),
+            annotations: rw_non_idempotent_destructive,
         },
         ToolDefinition {
             name: "copy_file",
+            title: "Copy File",
             description: "Copy a file to a new destination inside allowed writable directories. Fails if the destination already exists.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "source": { "type": "string" },
@@ -1033,12 +1242,15 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["source", "destination"]
             }),
-            annotations: rw,
+            output_schema: out_text.clone(),
+            annotations: rw_idempotent_safe,
         },
         ToolDefinition {
             name: "search_files",
+            title: "Search Files",
             description: "Parallel, .gitignore-aware file search using compiled DFA glob matching inside allowed directories.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -1050,12 +1262,42 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "pattern"]
             }),
+            output_schema: out_text.clone(),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: "get_file_info",
+            title: "Get File Info",
+            description: "Retrieve detailed file or directory metadata (size, timestamps, type, octal permissions).",
+            input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+            output_schema: out_text.clone(),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: "list_allowed_directories",
+            title: "List Allowed Directories",
+            description: "List all root directories currently exposed by the capability sandbox.",
+            input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
+                "type": "object",
+                "properties": {}
+            }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "grep_files",
+            title: "Grep Files",
             description: "Parallel ripgrep-style content search across files (regex or fixed string), automatically skipping binary files and honoring .gitignore.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
@@ -1071,36 +1313,19 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "query"]
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: "get_file_info",
-            description: "Retrieve detailed file or directory metadata (size, ISO-8601 timestamps, type, octal permissions).",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" }
-                },
-                "required": ["path"]
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: "list_allowed_directories",
-            description: "List all root directories currently exposed by the capability sandbox.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {}
-            }),
+            output_schema: out_text.clone(),
             annotations: ro.clone(),
         },
         ToolDefinition {
             name: "get_metrics",
+            title: "Get Metrics",
             description: "Return live per-tool latency telemetry (p50/p95/p99/avg ms, call counts, errors, bytes processed) and server uptime.",
             input_schema: json!({
+                "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",
                 "properties": {}
             }),
+            output_schema: out_text,
             annotations: ro,
         },
     ]

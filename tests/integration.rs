@@ -265,13 +265,13 @@ fn test_directory_search_grep_and_move() {
 
     let server = make_server(&tmp, false);
 
-    // search_files honors .gitignore
+    // search_files honors .gitignore (**/*.rs matches recursively, *.rs top-level only)
     let search = call_ok(
         &server,
         "search_files",
         json!({
             "path": root.to_string_lossy(),
-            "pattern": "*.rs"
+            "pattern": "**/*.rs"
         }),
     );
     assert!(search.contains("main.rs"));

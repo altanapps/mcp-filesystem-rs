@@ -63,11 +63,12 @@ pub fn grep_files(
     }
 
     let resolved = sandbox.resolve(path)?;
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
     let meta = resolved
         .root
         .dir
-        .metadata(resolved.cap_path())
-        .map_err(|e| crate::sandbox::map_cap_io_err(e, path))?;
+        .symlink_metadata(resolved.cap_path())
+        .map_err(|e| crate::sandbox::map_cap_io_err(e, "lstat", &abs_display))?;
 
     let pattern = if opts.fixed_strings {
         regex::escape(&opts.query)

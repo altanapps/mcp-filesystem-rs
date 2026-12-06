@@ -4,6 +4,7 @@ pub mod http;
 pub mod metrics;
 pub mod ops;
 pub mod protocol;
+pub mod resources;
 pub mod sandbox;
 pub mod server;
 pub mod transport;

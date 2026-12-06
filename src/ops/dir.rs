@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use cap_std::fs::Dir;
-use chrono::{DateTime, Utc};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use chrono::{DateTime, Local};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 
 use crate::cancel::CancelToken;
@@ -13,7 +13,7 @@ use crate::sandbox::{Sandbox, map_cap_io_err};
 pub struct DirEntryInfo {
     pub name: String,
     pub is_dir: bool,
-    pub size: u64,
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +43,8 @@ pub struct FileInfo {
     #[serde(rename = "isFile")]
     pub is_file: bool,
     pub permissions: String,
+    #[serde(rename = "hardLinks")]
+    pub hard_links: u64,
 }
 
 pub fn list_directory(
@@ -55,11 +57,12 @@ pub fn list_directory(
     }
 
     let resolved = sandbox.resolve(path)?;
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
     let read_dir = resolved
         .root
         .dir
         .read_dir(resolved.cap_path())
-        .map_err(|e| map_cap_io_err(e, path))?;
+        .map_err(|e| map_cap_io_err(e, "readdir", &abs_display))?;
 
     let mut entries = Vec::new();
     for entry in read_dir {
@@ -69,13 +72,27 @@ pub fn list_directory(
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let file_type = entry.file_type()?;
-        let is_dir = file_type.is_dir();
-        let size = if is_dir {
-            0
+        if file_type.is_symlink() {
+            // Only report target size if the symlink resolves inside allowed directories (#5190)
+            let child_abs = resolved.abs_path.join(&name);
+            let child_str = child_abs.to_string_lossy().into_owned();
+            let (is_dir, size) = match sandbox.resolve(&child_str) {
+                Ok(target) => match target.root.dir.symlink_metadata(target.cap_path()) {
+                    Ok(m) => (m.is_dir(), if m.is_dir() { Some(0) } else { Some(m.len()) }),
+                    Err(_) => (false, None),
+                },
+                Err(_) => (false, None),
+            };
+            entries.push(DirEntryInfo { name, is_dir, size });
         } else {
-            entry.metadata().map(|m| m.len()).unwrap_or(0)
-        };
-        entries.push(DirEntryInfo { name, is_dir, size });
+            let is_dir = file_type.is_dir();
+            let size = if is_dir {
+                Some(0)
+            } else {
+                entry.metadata().ok().map(|m| m.len())
+            };
+            entries.push(DirEntryInfo { name, is_dir, size });
+        }
     }
 
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -99,7 +116,13 @@ pub fn format_directory_list(entries: &[DirEntryInfo]) -> String {
 pub fn format_directory_list_with_sizes(entries: &[DirEntryInfo], sort_by: &str) -> String {
     let mut sorted = entries.to_vec();
     if sort_by == "size" {
-        sorted.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        // Known sizes descending, unknown sizes last (#5190)
+        sorted.sort_by(|a, b| match (a.size, b.size) {
+            (Some(sa), Some(sb)) => sb.cmp(&sa).then_with(|| a.name.cmp(&b.name)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.name.cmp(&b.name),
+        });
     } else {
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
     }
@@ -107,17 +130,26 @@ pub fn format_directory_list_with_sizes(entries: &[DirEntryInfo], sort_by: &str)
     let mut total_files = 0usize;
     let mut total_dirs = 0usize;
     let mut total_size = 0u64;
+    let mut unknown_files = 0usize;
 
     let mut lines: Vec<String> = sorted
         .iter()
         .map(|e| {
             if e.is_dir {
                 total_dirs += 1;
-                format!("[DIR]  {:<30}", e.name)
+                format!("[DIR] {:<30}", e.name)
             } else {
                 total_files += 1;
-                total_size += e.size;
-                format!("[FILE] {:<30} {:>10}", e.name, format_size(e.size))
+                match e.size {
+                    Some(sz) => {
+                        total_size += sz;
+                        format!("[FILE] {:<30} {:>10}", e.name, format_size(sz))
+                    }
+                    None => {
+                        unknown_files += 1;
+                        format!("[FILE] {:<30} {:>10}", e.name, "unknown")
+                    }
+                }
             }
         })
         .collect();
@@ -127,7 +159,17 @@ pub fn format_directory_list_with_sizes(entries: &[DirEntryInfo], sort_by: &str)
         "Total: {} files, {} directories",
         total_files, total_dirs
     ));
-    lines.push(format!("Combined size: {}", format_size(total_size)));
+    if unknown_files > 0 {
+        let noun = if unknown_files == 1 { "file" } else { "files" };
+        lines.push(format!(
+            "Combined size: {} (excludes {} {} of unknown size)",
+            format_size(total_size),
+            unknown_files,
+            noun
+        ));
+    } else {
+        lines.push(format!("Combined size: {}", format_size(total_size)));
+    }
     lines.join("\n")
 }
 
@@ -192,7 +234,7 @@ fn build_tree_recursive(
     let read_dir = match dir.read_dir(cap_path) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(Vec::new()),
-        Err(e) => return Err(map_cap_io_err(e, &cap_path.to_string_lossy())),
+        Err(e) => return Err(map_cap_io_err(e, "readdir", &cap_path.to_string_lossy())),
     };
 
     let mut raw_entries = Vec::new();
@@ -203,11 +245,9 @@ fn build_tree_recursive(
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
-        // Never traverse symlinks in tree view to stay strictly inside capability root
-        if ft.is_symlink() {
-            continue;
-        }
-        raw_entries.push((name, ft.is_dir()));
+        // Symlinks (including symlinked dirs) appear as file entries without descending
+        let is_dir = ft.is_dir() && !ft.is_symlink();
+        raw_entries.push((name, is_dir));
     }
 
     raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -224,7 +264,7 @@ fn build_tree_recursive(
             rel_display.join(&name)
         };
 
-        if excludes.is_match(&child_rel) || excludes.is_match(&name) {
+        if excludes.is_match(&child_rel) {
             continue;
         }
 
@@ -280,27 +320,32 @@ pub fn get_file_info(sandbox: &Sandbox, path: &str, cancel: &CancelToken) -> FsR
     }
 
     let resolved = sandbox.resolve(path)?;
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
     let meta = resolved
         .root
         .dir
-        .metadata(resolved.cap_path())
-        .map_err(|e| map_cap_io_err(e, path))?;
+        .symlink_metadata(resolved.cap_path())
+        .map_err(|e| map_cap_io_err(e, "lstat", &abs_display))?;
 
     let created = meta.created().ok().map(format_cap_time);
     let modified = meta.modified().ok().map(format_cap_time);
     let accessed = meta.accessed().ok().map(format_cap_time);
 
     #[cfg(unix)]
-    let permissions = {
+    let (permissions, hard_links) = {
+        use cap_std::fs::MetadataExt;
         use cap_std::fs::PermissionsExt;
-        format!("{:o}", meta.permissions().mode() & 0o777)
+        (format!("{:o}", meta.permissions().mode() & 0o777), meta.nlink())
     };
     #[cfg(not(unix))]
-    let permissions = if meta.permissions().readonly() {
-        "444".to_string()
-    } else {
-        "644".to_string()
-    };
+    let (permissions, hard_links) = (
+        if meta.permissions().readonly() {
+            "444".to_string()
+        } else {
+            "644".to_string()
+        },
+        1u64,
+    );
 
     Ok(FileInfo {
         size: meta.len(),
@@ -310,13 +355,32 @@ pub fn get_file_info(sandbox: &Sandbox, path: &str, cancel: &CancelToken) -> FsR
         is_directory: meta.is_dir(),
         is_file: meta.is_file(),
         permissions,
+        hard_links,
     })
+}
+
+pub fn format_file_info(info: &FileInfo) -> String {
+    let mut lines = vec![format!("size: {}", info.size)];
+    if let Some(ref c) = info.created {
+        lines.push(format!("created: {}", c));
+    }
+    if let Some(ref m) = info.modified {
+        lines.push(format!("modified: {}", m));
+    }
+    if let Some(ref a) = info.accessed {
+        lines.push(format!("accessed: {}", a));
+    }
+    lines.push(format!("isDirectory: {}", info.is_directory));
+    lines.push(format!("isFile: {}", info.is_file));
+    lines.push(format!("permissions: {}", info.permissions));
+    lines.push(format!("hardLinks: {}", info.hard_links));
+    lines.join("\n")
 }
 
 fn format_cap_time(t: cap_std::time::SystemTime) -> String {
     let std_time = t.into_std();
-    let dt: DateTime<Utc> = std_time.into();
-    dt.to_rfc3339()
+    let dt: DateTime<Local> = std_time.into();
+    dt.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -340,13 +404,28 @@ pub fn format_size(bytes: u64) -> String {
 pub fn build_globset(patterns: &[String]) -> FsResult<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat)
-            .map_err(|e| FsError::InvalidInput(format!("Invalid glob '{}': {}", pat, e)))?;
-        builder.add(glob);
-        if !pat.contains('/') && !pat.starts_with("**/") {
-            let deep = format!("**/{}", pat);
-            if let Ok(g) = Glob::new(&deep) {
-                builder.add(g);
+        let has_star = pat.contains('*');
+        if !has_star {
+            for p in [
+                pat.clone(),
+                format!("**/{}", pat),
+                format!("{}/**", pat),
+                format!("**/{}/**", pat),
+            ] {
+                if let Ok(g) = GlobBuilder::new(&p).literal_separator(true).build() {
+                    builder.add(g);
+                }
+            }
+        } else {
+            let glob = GlobBuilder::new(pat)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| FsError::InvalidInput(format!("Invalid glob '{}': {}", pat, e)))?;
+            builder.add(glob);
+            if let Some(dir_prefix) = pat.strip_suffix("/**") {
+                if let Ok(g) = GlobBuilder::new(dir_prefix).literal_separator(true).build() {
+                    builder.add(g);
+                }
             }
         }
     }

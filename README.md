@@ -18,9 +18,10 @@ A high-performance, capability-sandboxed **Rust** re-architecture of the officia
 
 Full drop-in parity with `@modelcontextprotocol/server-filesystem` plus content search and observability:
 
-- **Reading:** `read_text_file` (`head`, backwards-chunked `tail`, `offset_line`/`limit_lines`), `read_file` (alias), `read_media_file` (base64 + MIME), `read_multiple_files`
-- **Writing & Editing:** `write_file` (atomic), `append_file`, `edit_file` (exact + indentation-preserving whitespace match + unified diff + `dryRun`), `create_directory`, `move_file`, `copy_file`
-- **Directory & Metadata:** `list_directory`, `list_directory_with_sizes`, `directory_tree` (bounded `depth`/`maxDepth` & `maxEntries` + glob excludes), `get_file_info`, `list_allowed_directories`
+- **Resources:** `file://{+path}` resource template (`resources/templates/list`, `resources/list`, `resources/read` with UTF-8/MIME sniffing and `-32002` `ResourceNotFoundError`)
+- **Reading:** `read_text_file` (`head`, backwards-chunked `tail`, `offset_line`/`limit_lines`), `read_file` (alias), `read_media_file` (base64 + MIME + `structuredContent`), `read_multiple_files`
+- **Writing & Editing:** `write_file` (in-place on existing files to preserve inode/permissions/hard links per `#4512`, atomic `create_new` for new files), `append_file`, `edit_file` (exact + tab/space-aware reindenting + fenced unified diff + `dryRun`), `create_directory`, `move_file`, `copy_file` (preserves permissions & mtime)
+- **Directory & Metadata:** `list_directory`, `list_directory_with_sizes` (unknown-size symlink handling), `directory_tree` (bounded `depth`/`maxDepth` & `maxEntries` + glob excludes), `get_file_info` (includes `hardLinks`), `list_allowed_directories`
 - **Search & Telemetry:** `search_files` (parallel DFA glob walker), `grep_files` (parallel regex/literal content search), `get_metrics` (live latency percentiles)
 
 ## Quickstart
@@ -128,6 +129,7 @@ node scripts/compare_bench.mjs \
 src/
 ├── main.rs        # CLI flags (clap), root initialization, stdio / HTTP boot
 ├── http.rs        # Stateless Streamable HTTP transport (/mcp, localhost Origin check)
+├── resources.rs   # MCP file://{+path} resource template & resources/read handler
 ├── sandbox.rs     # Capability-based Sandbox (cap_std::fs::Dir + MCP Roots)
 ├── cancel.rs      # Lock-free CancelToken wired to notifications/cancelled
 ├── metrics.rs     # Per-tool latency histograms (p50/p95/p99) & stderr JSON logging

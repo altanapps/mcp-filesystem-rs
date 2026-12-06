@@ -39,16 +39,17 @@ pub fn search_files(
     }
 
     let resolved = sandbox.resolve(path)?;
+    let abs_display = resolved.abs_path.to_string_lossy().into_owned();
     // Verify the start directory actually exists via the capability handle.
     let meta = resolved
         .root
         .dir
-        .metadata(resolved.cap_path())
-        .map_err(|e| crate::sandbox::map_cap_io_err(e, path))?;
+        .symlink_metadata(resolved.cap_path())
+        .map_err(|e| crate::sandbox::map_cap_io_err(e, "lstat", &abs_display))?;
     if !meta.is_dir() {
-        return Err(FsError::InvalidInput(format!(
-            "Search path '{}' is not a directory",
-            path
+        return Err(FsError::PosixIo(format!(
+            "ENOTDIR: not a directory, scandir '{}'",
+            abs_display
         )));
     }
 
@@ -126,7 +127,7 @@ pub fn search_files(
 
             scanned_count.fetch_add(1, Ordering::Relaxed);
 
-            if matcher.is_match(rel_to_start) || matcher.is_match(file_name) {
+            if matcher.is_match(rel_to_start) {
                 let prev = match_count.fetch_add(1, Ordering::Relaxed);
                 if prev < max_results {
                     let mut guard = results.lock().expect("results mutex poisoned");
@@ -168,19 +169,17 @@ fn compile_search_matcher(pattern: &str) -> FsResult<globset::GlobSet> {
     let has_glob_meta = trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('[');
 
     let effective_patterns: Vec<String> = if has_glob_meta {
-        let mut list = vec![trimmed.to_string()];
-        if !trimmed.contains('/') && !trimmed.starts_with("**/") {
-            list.push(format!("**/{}", trimmed));
-        }
-        list
+        // Match globs directly against relative path: '*.ts' is top-level only, '**/*.ts' is any depth.
+        vec![trimmed.to_string()]
     } else {
-        // Substring convenience matching (matches official server behavior for bare terms like "config")
+        // Bare terms match as substrings at any depth
         vec![format!("*{}*", trimmed), format!("**/*{}*", trimmed)]
     };
 
     for p in effective_patterns {
         let glob = GlobBuilder::new(&p)
             .case_insensitive(true)
+            .literal_separator(has_glob_meta)
             .build()
             .map_err(|e| FsError::InvalidInput(format!("Invalid search pattern '{}': {}", p, e)))?;
         builder.add(glob);

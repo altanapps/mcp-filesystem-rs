@@ -223,7 +223,7 @@ function measurePeakRssUnderLoadMb(command, args, root) {
         name: "search_files",
         arguments: {
           path: root,
-          pattern: "*file_007.rs",
+          pattern: "**/*file_007.rs",
           excludePatterns: ["node_modules", ".git"],
         },
       },
@@ -578,7 +578,7 @@ async function benchSuite(label, isRust, command, args, fixture, runHttp) {
       iters: 8,
       args: () => ({
         path: root,
-        pattern: "*file_007.rs",
+        pattern: "**/*file_007.rs",
         excludePatterns: ["node_modules", ".git"],
       }),
     },
@@ -588,7 +588,7 @@ async function benchSuite(label, isRust, command, args, fixture, runHttp) {
       iters: 6,
       args: () => ({
         path: root,
-        pattern: "*file_007.rs",
+        pattern: "**/*file_007.rs",
       }),
     },
   ];
@@ -673,7 +673,7 @@ async function benchSuite(label, isRust, command, args, fixture, runHttp) {
         name: "search_files",
         arguments: {
           path: root,
-          pattern: "*file_009.rs",
+          pattern: "**/*file_009.rs",
           excludePatterns: ["node_modules", ".git"],
         },
       });
@@ -718,7 +718,7 @@ async function benchSuite(label, isRust, command, args, fixture, runHttp) {
           fivePkgs.map((p) =>
             client.request("tools/call", {
               name: "search_files",
-              arguments: { path: p, pattern: "*.rs" },
+              arguments: { path: p, pattern: "**/*.rs" },
             })
           )
         );
