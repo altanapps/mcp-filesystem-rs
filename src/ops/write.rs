@@ -52,7 +52,13 @@ pub fn write_file(
         ));
     }
 
-    atomic_write_in_dir(&resolved.root.dir, resolved.cap_path(), content.as_bytes(), path)?;
+    atomic_write_in_dir(
+        &resolved.root.dir,
+        resolved.cap_path(),
+        content.as_bytes(),
+        sandbox.fsync_writes(),
+        path,
+    )?;
 
     Ok(WriteOutput {
         bytes_written: content.len() as u64,
@@ -155,6 +161,7 @@ pub fn edit_file(
             &resolved.root.dir,
             resolved.cap_path(),
             final_content.as_bytes(),
+            sandbox.fsync_writes(),
             path,
         )?;
         final_content.len() as u64
@@ -242,7 +249,13 @@ pub fn move_file(
     Ok((src.abs_path, dst.abs_path))
 }
 
-fn atomic_write_in_dir(dir: &Dir, target_rel: &Path, data: &[u8], hint: &str) -> FsResult<()> {
+fn atomic_write_in_dir(
+    dir: &Dir,
+    target_rel: &Path,
+    data: &[u8],
+    fsync: bool,
+    hint: &str,
+) -> FsResult<()> {
     let parent = target_rel.parent().unwrap_or_else(|| Path::new(""));
     let file_name = target_rel
         .file_name()
@@ -265,7 +278,14 @@ fn atomic_write_in_dir(dir: &Dir, target_rel: &Path, data: &[u8], hint: &str) ->
         .open_with(&tmp_rel, &opts)
         .map_err(|e| map_cap_io_err(e, hint))?;
 
-    if let Err(err) = tmp_file.write_all(data).and_then(|_| tmp_file.sync_data()) {
+    let write_res = tmp_file.write_all(data).and_then(|_| {
+        if fsync {
+            tmp_file.sync_data()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(err) = write_res {
         drop(tmp_file);
         let _ = dir.remove_file(&tmp_rel);
         return Err(map_cap_io_err(err, hint));

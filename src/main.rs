@@ -35,6 +35,10 @@ struct Cli {
     /// Emit structured JSON latency metrics for every tool call to stderr
     #[arg(long = "metrics-stderr")]
     metrics_stderr: bool,
+
+    /// Call fsync (sync_data) before atomic rename on every write/edit for strict crash durability
+    #[arg(long = "fsync")]
+    fsync: bool,
 }
 
 fn main() -> ExitCode {
@@ -62,7 +66,7 @@ fn main() -> ExitCode {
     }
 
     let sandbox = match Sandbox::new(configs, cli.read_only, Some(cli.max_read_bytes)) {
-        Ok(sb) => Arc::new(sb),
+        Ok(sb) => Arc::new(sb.with_fsync_writes(cli.fsync)),
         Err(err) => {
             eprintln!("Failed to initialize sandbox: {}", err);
             return ExitCode::from(1);

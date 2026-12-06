@@ -47,6 +47,7 @@ pub struct Sandbox {
     roots: RwLock<Vec<Arc<RootEntry>>>,
     global_read_only: bool,
     max_read_bytes: u64,
+    fsync_writes: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +80,17 @@ impl Sandbox {
             roots: RwLock::new(entries),
             global_read_only,
             max_read_bytes: max_read_bytes.unwrap_or(Self::DEFAULT_MAX_READ_BYTES),
+            fsync_writes: false,
         })
+    }
+
+    pub fn with_fsync_writes(mut self, enabled: bool) -> Self {
+        self.fsync_writes = enabled;
+        self
+    }
+
+    pub fn fsync_writes(&self) -> bool {
+        self.fsync_writes
     }
 
     pub fn max_read_bytes(&self) -> u64 {
