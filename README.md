@@ -68,26 +68,43 @@ cargo build --release
 
 ## Benchmarks vs. `@modelcontextprotocol/server-filesystem`
 
-End-to-end `stdio` JSON-RPC benchmarks comparing `mcp-filesystem-rs` (`2.6 MB` stripped release binary, `rustc 1.96.0`) against `@modelcontextprotocol/server-filesystem` **v2.4.2** (invoked directly via `node dist/index.js` on Node `v26.13.1`, excluding `npx` resolution overhead) on macOS Apple Silicon using an identical fixture (**2,000** nested `.rs` files + **500** gitignored `node_modules` files + **2 MiB** log file):
+End-to-end `stdio` and Streamable HTTP benchmarks comparing `mcp-filesystem-rs` (`2.6 MB` stripped release binary, `rustc 1.96.0`) against `@modelcontextprotocol/server-filesystem` **v2.4.2** (invoked directly via `node dist/index.js` on Node `v26.13.1`, excluding `npx` resolution overhead) on macOS Apple Silicon using a **10,000-file monorepo fixture** (+ 2,500 gitignored `node_modules` files + 2 MiB log + 2 MiB PNG + 5,000-line Rust file):
 
+### Startup, Scale, Concurrency & HTTP
 | Benchmark | Node v2.4.2 (p50) | Rust (p50) | Speedup | Node (p95) | Rust (p95) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `cold_start` (`initialize` + `tools/list`) | 95.53 ms | **3.53 ms** | **27.1× faster** | 97.18 ms | **5.78 ms** |
-| `search_files` (default, w/ `node_modules` + `.git`) | 253.56 ms | **5.31 ms** | **47.8× faster** | 258.32 ms | **6.80 ms** |
-| `search_files` (2,000 files, excl `node_modules`) | 211.04 ms | **5.41 ms** | **39.0× faster** | 215.13 ms | **6.59 ms** |
-| `directory_tree` (100 files) | 1.73 ms | **0.34 ms** | **5.0× faster** | 2.06 ms | **0.37 ms** |
-| `read_text_file` (2 MiB, `tail=25`) | 0.21 ms | **0.05 ms** | **4.0× faster** | 0.27 ms | **0.06 ms** |
-| `read_text_file` (2 MiB, `head=25`) | 0.21 ms | **0.06 ms** | **3.6× faster** | 0.26 ms | **0.07 ms** |
-| `read_text_file` (small ~1 KB) | 0.26 ms | **0.08 ms** | **3.5× faster** | 0.40 ms | **0.09 ms** |
-| `read_multiple_files` (20 files) | 1.73 ms | **0.50 ms** | **3.5× faster** | 1.98 ms | **0.55 ms** |
-| `get_file_info` (`stat`) | 0.13 ms | **0.04 ms** | **2.9× faster** | 0.17 ms | **0.05 ms** |
-| `edit_file` (500 lines, `dryRun`) | 0.27 ms | **0.12 ms** | **2.3× faster** | 0.35 ms | **0.14 ms** |
-| `list_directory` (root) | 0.16 ms | **0.08 ms** | **2.0× faster** | 0.20 ms | **0.09 ms** |
-| `read_text_file` (2 MiB, full) | 5.48 ms | **2.93 ms** | **1.9× faster** | 6.32 ms | **3.15 ms** |
-| `write_file` (atomic temp + `rename`) | 0.27 ms | **0.16 ms** | **1.8× faster** | 0.34 ms | **0.20 ms** |
-| **Peak RSS Memory** | **79.70 MB** | **6.78 MB** | **11.8× lower** | — | — |
+| `search_files` (12.5k default w/ `node_modules`) | 1,211.97 ms | **5.85 ms** | **207.0× faster** | 1,219.21 ms | **5.95 ms** |
+| `search_files` (10k files, excl `node_modules`) | 1,021.51 ms | **5.88 ms** | **173.7× faster** | 1,041.25 ms | **5.97 ms** |
+| `cold_start` (`initialize` + `tools/list`) | 91.17 ms | **2.52 ms** | **36.2× faster** | 92.62 ms | **2.87 ms** |
+| `HTTP POST /mcp` 16× concurrent burst (wall) | 6.88 ms | **1.43 ms** | **4.8× faster** | 9.79 ms | **1.48 ms** |
+| `HTTP POST /mcp` sequential read | 0.86 ms | **0.24 ms** | **3.6× faster** | 1.36 ms | **0.29 ms** |
+| HOL: `read_text_file` **during** 10k `search_files` | 0.99 ms | **0.30 ms** | **3.3× faster** | 1.15 ms | **0.35 ms** |
+| `stdio` 32× concurrent reads (wall) | 2.55 ms | **0.87 ms** | **2.9× faster** | 2.91 ms | **0.93 ms** |
+| Workflow: find symbol in 1,000 files (`grep_files` vs search+batch read) | 41.05 ms | **27.27 ms** | **1.5× faster** | 41.57 ms | **28.91 ms** |
+| **Peak RSS (under heavy load)** | **114.19 MB** | **30.97 MB** | **3.7× lower** | — | — |
+| **Peak RSS (idle / single read)** | **79.70 MB** | **6.78 MB** | **11.8× lower** | — | — |
 
-> Enabling `--fsync` adds an explicit `sync_data()` flush before atomic `rename` (~3.8 ms on APFS SSDs) for strict crash durability.
+### Single-Call Tool Operations (`stdio`)
+| Benchmark | Node v2.4.2 (p50) | Rust (p50) | Speedup | Node (p95) | Rust (p95) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `list_directory_with_sizes` (root, 50+ entries) | 2.50 ms | **0.12 ms** | **21.0× faster** | 2.72 ms | **0.15 ms** |
+| `directory_tree` (200 files, `depth=3`) | 3.13 ms | **0.64 ms** | **4.9× faster** | 3.42 ms | **0.71 ms** |
+| `copy_file` + `move_file` (pair) | 0.91 ms | **0.22 ms** | **4.1× faster** | 1.12 ms | **0.44 ms** |
+| `read_text_file` (2 MiB, `head=25`) | 0.22 ms | **0.06 ms** | **3.7× faster** | 0.25 ms | **0.08 ms** |
+| `read_text_file` (100 rotating ~1 KB files) | 0.26 ms | **0.08 ms** | **3.4× faster** | 0.37 ms | **0.10 ms** |
+| `append_file` (log line) | 0.21 ms | **0.06 ms** | **3.4× faster** | 0.25 ms | **0.09 ms** |
+| `read_text_file` (2 MiB, `tail=25`) | 0.20 ms | **0.06 ms** | **3.3× faster** | 0.25 ms | **0.07 ms** |
+| `read_multiple_files` (20 files) | 1.74 ms | **0.54 ms** | **3.2× faster** | 1.94 ms | **0.63 ms** |
+| `get_file_info` (`stat`) | 0.13 ms | **0.04 ms** | **2.8× faster** | 0.15 ms | **0.05 ms** |
+| `read_text_file` (2 MiB, full) | 5.41 ms | **2.76 ms** | **2.0× faster** | 6.42 ms | **3.31 ms** |
+| `write_file` (atomic temp + `rename`) | 0.29 ms | **0.17 ms** | **1.7× faster** | 0.48 ms | **0.30 ms** |
+| `read_media_file` (2 MiB PNG → base64) | 4.62 ms | **3.57 ms** | **1.3× faster** | 6.43 ms | **3.94 ms** |
+| `edit_file` (5,000 lines, real write `dryRun: false`) | 1.07 ms | **1.05 ms** | **1.0× (tied)** | 1.43 ms | **1.17 ms** |
+
+> **Notes on realism:**
+> - On large payload serialization (`read_media_file` 2 MiB base64) and single-file 5,000-line `edit_file`, Node's C++ `Buffer` and V8 JIT narrow the gap to ~1.0–1.3×.
+> - On directory traversal (`search_files`, `list_directory_with_sizes`), cold starts, concurrency, HTTP bursts, and memory footprint, the Rust capability-sandboxed architecture wins by **3× to 207×**.
+> - Enabling `--fsync` adds an explicit `sync_data()` flush before atomic `rename` (~3.8 ms on APFS SSDs) for strict crash durability.
 
 ## Testing & Benchmarks
 
