@@ -150,24 +150,31 @@ fn handle_connection(mut stream: TcpStream, server: &McpServer) -> io::Result<()
 
     let path = req.target.split('?').next().unwrap_or("");
     if path != MCP_PATH {
-        write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"Not Found")?;
+        write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "text/plain",
+            &[],
+            b"Not Found",
+        )?;
         return Ok(());
     }
 
     // Validate Origin header against localhost policy
     let origin_header = req.headers.get("origin").cloned();
-    if let Some(ref origin) = origin_header {
-        if !is_allowed_localhost_origin(origin) {
-            write_http_response(
-                &mut stream,
-                403,
-                "Forbidden",
-                "text/plain",
-                &[],
-                b"Forbidden: non-localhost Origin",
-            )?;
-            return Ok(());
-        }
+    if let Some(ref origin) = origin_header
+        && !is_allowed_localhost_origin(origin)
+    {
+        write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "text/plain",
+            &[],
+            b"Forbidden: non-localhost Origin",
+        )?;
+        return Ok(());
     }
 
     let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -186,7 +193,14 @@ fn handle_connection(mut stream: TcpStream, server: &McpServer) -> io::Result<()
                 "Access-Control-Allow-Headers".to_string(),
                 "Content-Type, Accept, MCP-Protocol-Version".to_string(),
             ));
-            write_http_response(&mut stream, 204, "No Content", "text/plain", &extra_headers, b"")?;
+            write_http_response(
+                &mut stream,
+                204,
+                "No Content",
+                "text/plain",
+                &extra_headers,
+                b"",
+            )?;
         }
         "GET" | "DELETE" => {
             extra_headers.push(("Allow".to_string(), "POST, OPTIONS".to_string()));
@@ -299,7 +313,9 @@ fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
         return Ok(None);
     }
 
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing HTTP method"))?

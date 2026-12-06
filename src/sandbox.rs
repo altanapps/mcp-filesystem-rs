@@ -263,8 +263,8 @@ impl Sandbox {
         }
 
         if raw.contains('\u{FFFD}') {
-            return Err(FsError::InvalidInput(format!(
-                "Path contains unrepresentable UTF-8 replacement character (U+FFFD): {}",
+            return Err(FsError::AccessDenied(format!(
+                "Access denied - path {} cannot be used: it is not valid UTF-8 text",
                 raw
             )));
         }
@@ -327,10 +327,10 @@ impl Sandbox {
         let Some((start_root, mut remaining)) =
             find_walk_start(&roots, &raw_abs, &lexical_candidate, has_parent_dir)
         else {
-            if let Ok(canon) = std::fs::canonicalize(&lexical_candidate) {
-                if let Some((root, rel)) = match_roots(&roots, &canon) {
-                    return build_resolved(root, &rel);
-                }
+            if let Ok(canon) = std::fs::canonicalize(&lexical_candidate)
+                && let Some((root, rel)) = match_roots(&roots, &canon)
+            {
+                return build_resolved(root, &rel);
             }
             return Err(FsError::AccessDenied(access_denied_msg(
                 &lexical_candidate,
@@ -370,33 +370,31 @@ impl Sandbox {
 
         while let Some(step) = remaining.pop_front() {
             match step {
-                WalkStep::RequireDir => {
-                    match std::fs::symlink_metadata(&cur_path) {
-                        Ok(m) if !m.is_dir() => {
-                            if match_roots(&roots, &cur_path).is_none() {
-                                return Err(FsError::AccessDenied(access_denied_msg(
-                                    &lexical_candidate,
-                                    &roots,
-                                )));
-                            }
-                            return Err(FsError::PosixIo(format!(
-                                "ENOTDIR: not a directory, lstat '{}'",
-                                cur_path.display()
+                WalkStep::RequireDir => match std::fs::symlink_metadata(&cur_path) {
+                    Ok(m) if !m.is_dir() => {
+                        if match_roots(&roots, &cur_path).is_none() {
+                            return Err(FsError::AccessDenied(access_denied_msg(
+                                &lexical_candidate,
+                                &roots,
                             )));
                         }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            if match_roots(&roots, &cur_path).is_none() {
-                                return Err(FsError::AccessDenied(access_denied_msg(
-                                    &lexical_candidate,
-                                    &roots,
-                                )));
-                            }
-                            return Err(format_posix_io(&e, "lstat", &cur_path.to_string_lossy()));
-                        }
+                        return Err(FsError::PosixIo(format!(
+                            "ENOTDIR: not a directory, lstat '{}'",
+                            cur_path.display()
+                        )));
                     }
-                }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if match_roots(&roots, &cur_path).is_none() {
+                            return Err(FsError::AccessDenied(access_denied_msg(
+                                &lexical_candidate,
+                                &roots,
+                            )));
+                        }
+                        return Err(format_posix_io(&e, "lstat", &cur_path.to_string_lossy()));
+                    }
+                },
                 WalkStep::Parent => {
                     // Check `cur_path` is a directory before stepping to parent (`file/..` -> ENOTDIR)
                     match std::fs::symlink_metadata(&cur_path) {
@@ -442,22 +440,22 @@ impl Sandbox {
                 }
                 WalkStep::Normal(seg) => {
                     // If `cur_path` is an existing non-directory, descending into `seg` is ENOTDIR
-                    if let Ok(cm) = std::fs::symlink_metadata(&cur_path) {
-                        if !cm.is_dir() {
-                            let projected = project_remaining(&cur_path.join(&seg), &remaining, false);
-                            if match_roots(&roots, &cur_path).is_none()
-                                && match_roots(&roots, &projected).is_none()
-                            {
-                                return Err(FsError::AccessDenied(access_denied_msg(
-                                    &lexical_candidate,
-                                    &roots,
-                                )));
-                            }
-                            return Err(FsError::PosixIo(format!(
-                                "ENOTDIR: not a directory, lstat '{}'",
-                                cur_path.join(&seg).display()
+                    if let Ok(cm) = std::fs::symlink_metadata(&cur_path)
+                        && !cm.is_dir()
+                    {
+                        let projected = project_remaining(&cur_path.join(&seg), &remaining, false);
+                        if match_roots(&roots, &cur_path).is_none()
+                            && match_roots(&roots, &projected).is_none()
+                        {
+                            return Err(FsError::AccessDenied(access_denied_msg(
+                                &lexical_candidate,
+                                &roots,
                             )));
                         }
+                        return Err(FsError::PosixIo(format!(
+                            "ENOTDIR: not a directory, lstat '{}'",
+                            cur_path.join(&seg).display()
+                        )));
                     }
 
                     let mut next_path = cur_path.join(&seg);
@@ -495,7 +493,8 @@ impl Sandbox {
                             if meta.file_type().is_symlink() {
                                 symlink_hops += 1;
                                 if symlink_hops > 40 {
-                                    if ever_left_roots || match_roots(&roots, &next_path).is_none() {
+                                    if ever_left_roots || match_roots(&roots, &next_path).is_none()
+                                    {
                                         return Err(FsError::AccessDenied(access_denied_msg(
                                             &lexical_candidate,
                                             &roots,
@@ -527,8 +526,8 @@ impl Sandbox {
                                 };
 
                                 if link_target.to_string_lossy().contains('\u{FFFD}') {
-                                    return Err(FsError::InvalidInput(format!(
-                                        "Symlink target contains unrepresentable UTF-8 replacement character (U+FFFD): {}",
+                                    return Err(FsError::AccessDenied(format!(
+                                        "Access denied - path {} cannot be used: it is not valid UTF-8 text",
                                         next_path.display()
                                     )));
                                 }
@@ -555,8 +554,7 @@ impl Sandbox {
 
                                 let mut target_steps: Vec<WalkStep>;
                                 if link_target.is_absolute() {
-                                    if let Some((t_root, t_rel)) =
-                                        match_roots(&roots, &link_target)
+                                    if let Some((t_root, t_rel)) = match_roots(&roots, &link_target)
                                     {
                                         cur_path = t_root.canonical_path.clone();
                                         target_steps = t_rel
@@ -678,11 +676,7 @@ impl Sandbox {
                                     &roots,
                                 )));
                             }
-                            return Err(format_posix_io(
-                                &e,
-                                "lstat",
-                                &next_path.to_string_lossy(),
-                            ));
+                            return Err(format_posix_io(&e, "lstat", &next_path.to_string_lossy()));
                         }
                     }
                 }
@@ -733,18 +727,20 @@ fn contains_foldable_space(s: &str) -> bool {
 fn is_unicode_space_separator(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
+        ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
     )
 }
 
 fn fold_unicode_spaces(s: &str) -> String {
     s.chars()
-        .map(|c| if is_unicode_space_separator(c) { ' ' } else { c })
+        .map(|c| {
+            if is_unicode_space_separator(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -756,10 +752,10 @@ fn resolve_unicode_space_entry(dir: &Path, wanted: &str) -> FsResult<Option<std:
     let mut matches = Vec::new();
     for entry in rd.flatten() {
         let os_name = entry.file_name();
-        if let Some(name_str) = os_name.to_str() {
-            if fold_unicode_spaces(name_str) == wanted_folded {
-                matches.push(os_name);
-            }
+        if let Some(name_str) = os_name.to_str()
+            && fold_unicode_spaces(name_str) == wanted_folded
+        {
+            matches.push(os_name);
         }
     }
     match matches.len() {
@@ -830,10 +826,12 @@ fn match_roots(roots: &[Arc<RootEntry>], candidate: &Path) -> Option<(Arc<RootEn
         if let Some(rel) = strip_prefix_platform(candidate, &root.canonical_path) {
             return Some((Arc::clone(root), rel));
         }
-        if root.display_path != root.canonical_path {
-            if let Some(rel) = strip_prefix_platform(candidate, &root.display_path) {
-                return Some((Arc::clone(root), rel));
-            }
+        if root.display_path != root.canonical_path
+            && let Some(rel) = strip_prefix_platform(candidate, &root.display_path)
+            && let Ok(live_canon) = std::fs::canonicalize(&root.display_path)
+            && live_canon == root.canonical_path
+        {
+            return Some((Arc::clone(root), rel));
         }
     }
     None
@@ -924,6 +922,15 @@ fn open_root(raw_path: &Path, read_only: bool) -> FsResult<RootEntry> {
         ))
     })?;
 
+    if canonical_path.to_string_lossy().contains('\u{FFFD}')
+        || display_path.to_string_lossy().contains('\u{FFFD}')
+    {
+        return Err(FsError::AccessDenied(format!(
+            "Access denied - path {} cannot be used: it is not valid UTF-8 text",
+            raw_path.display()
+        )));
+    }
+
     if !canonical_path.is_dir() {
         return Err(FsError::InvalidInput(format!(
             "Allowed path '{}' is not a directory",
@@ -945,10 +952,10 @@ pub fn expand_tilde(input: &str) -> PathBuf {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home);
         }
-    } else if let Some(rest) = input.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    } else if let Some(rest) = input.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(input)
 }
@@ -993,7 +1000,26 @@ pub fn path_to_file_url(path: &Path) -> String {
     out.push_str("file://");
     for &b in raw.as_bytes() {
         let safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'@');
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b':'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            );
         if safe {
             out.push(b as char);
         } else {
@@ -1008,12 +1034,13 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

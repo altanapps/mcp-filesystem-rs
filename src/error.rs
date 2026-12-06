@@ -55,16 +55,10 @@ pub fn format_posix_io(err: &io::Error, op: &str, path: &str) -> FsError {
                 ));
             }
             13 => {
-                return FsError::PosixIo(format!(
-                    "EACCES: permission denied, {} '{}'",
-                    op, path
-                ));
+                return FsError::PosixIo(format!("EACCES: permission denied, {} '{}'", op, path));
             }
             20 => {
-                return FsError::PosixIo(format!(
-                    "ENOTDIR: not a directory, {} '{}'",
-                    op, path
-                ));
+                return FsError::PosixIo(format!("ENOTDIR: not a directory, {} '{}'", op, path));
             }
             21 => {
                 return FsError::PosixIo(format!(
@@ -73,10 +67,7 @@ pub fn format_posix_io(err: &io::Error, op: &str, path: &str) -> FsError {
                 ));
             }
             17 => {
-                return FsError::PosixIo(format!(
-                    "EEXIST: file already exists, {} '{}'",
-                    op, path
-                ));
+                return FsError::PosixIo(format!("EEXIST: file already exists, {} '{}'", op, path));
             }
             _ => {}
         }
@@ -87,22 +78,19 @@ pub fn format_posix_io(err: &io::Error, op: &str, path: &str) -> FsError {
             "ENOENT: no such file or directory, {} '{}'",
             op, path
         )),
-        io::ErrorKind::PermissionDenied => FsError::PosixIo(format!(
-            "EACCES: permission denied, {} '{}'",
-            op, path
-        )),
-        io::ErrorKind::NotADirectory => FsError::PosixIo(format!(
-            "ENOTDIR: not a directory, {} '{}'",
-            op, path
-        )),
+        io::ErrorKind::PermissionDenied => {
+            FsError::PosixIo(format!("EACCES: permission denied, {} '{}'", op, path))
+        }
+        io::ErrorKind::NotADirectory => {
+            FsError::PosixIo(format!("ENOTDIR: not a directory, {} '{}'", op, path))
+        }
         io::ErrorKind::IsADirectory => FsError::PosixIo(format!(
             "EISDIR: illegal operation on a directory, {} '{}'",
             op, path
         )),
-        io::ErrorKind::AlreadyExists => FsError::PosixIo(format!(
-            "EEXIST: file already exists, {} '{}'",
-            op, path
-        )),
+        io::ErrorKind::AlreadyExists => {
+            FsError::PosixIo(format!("EEXIST: file already exists, {} '{}'", op, path))
+        }
         _ => FsError::Io(io::Error::new(err.kind(), err.to_string())),
     }
 }

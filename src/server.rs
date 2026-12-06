@@ -16,9 +16,7 @@ use crate::ops::dir::{
     get_file_info, list_directory,
 };
 use crate::ops::grep::{GrepOptions, grep_files};
-use crate::ops::read::{
-    ReadTextOptions, read_media_file, read_multiple_files, read_text_file,
-};
+use crate::ops::read::{ReadTextOptions, read_media_file, read_multiple_files, read_text_file};
 use crate::ops::search::{SearchOptions, search_files};
 use crate::ops::write::{
     EditOperation, append_file, copy_file, create_directory, edit_file, move_file, write_file,
@@ -83,24 +81,23 @@ impl RootsBarrier {
         let mut st = self.state.lock().expect("roots barrier mutex poisoned");
         let is_current = st.pending_request_id.as_deref() == Some(id_str);
         if is_current {
-            if msg.error.is_none() {
-                if let Some(roots_arr) = msg
+            if msg.error.is_none()
+                && let Some(roots_arr) = msg
                     .result
                     .as_ref()
                     .and_then(|r| r.get("roots"))
                     .and_then(|v| v.as_array())
+            {
+                let uris: Vec<String> = roots_arr
+                    .iter()
+                    .filter_map(|item| item.get("uri").and_then(|u| u.as_str()))
+                    .map(|s| s.to_string())
+                    .collect();
+                let allow_empty = st.roots_in_force;
+                if let Ok(applied) = sandbox.update_roots_from_uris(&uris, allow_empty)
+                    && (!applied.is_empty() || allow_empty)
                 {
-                    let uris: Vec<String> = roots_arr
-                        .iter()
-                        .filter_map(|item| item.get("uri").and_then(|u| u.as_str()))
-                        .map(|s| s.to_string())
-                        .collect();
-                    let allow_empty = st.roots_in_force;
-                    if let Ok(applied) = sandbox.update_roots_from_uris(&uris, allow_empty) {
-                        if !applied.is_empty() || allow_empty {
-                            st.roots_in_force = true;
-                        }
-                    }
+                    st.roots_in_force = true;
                 }
             }
             st.pending_request_id = None;
@@ -177,11 +174,8 @@ impl McpServer {
             let msg: JsonRpcMessage = match serde_json::from_str(&raw_msg) {
                 Ok(m) => m,
                 Err(err) => {
-                    let resp = JsonRpcResponse::err(
-                        Value::Null,
-                        -32700,
-                        format!("Parse error: {}", err),
-                    );
+                    let resp =
+                        JsonRpcResponse::err(Value::Null, -32700, format!("Parse error: {}", err));
                     send_response(&out_tx, resp);
                     continue;
                 }
@@ -383,11 +377,17 @@ impl McpServer {
                 .map(|id| handle_read_resource(&self.sandbox, id, msg.params.as_ref())),
             "tools/call" => msg.id.map(|id| {
                 let params = msg.params.unwrap_or(Value::Null);
-                handle_tool_call(&self.sandbox, &self.metrics, id, params, &CancelToken::new())
+                handle_tool_call(
+                    &self.sandbox,
+                    &self.metrics,
+                    id,
+                    params,
+                    &CancelToken::new(),
+                )
             }),
-            other => msg.id.map(|id| {
-                JsonRpcResponse::err(id, -32601, format!("Method not found: {}", other))
-            }),
+            other => msg
+                .id
+                .map(|id| JsonRpcResponse::err(id, -32601, format!("Method not found: {}", other))),
         }
     }
 
@@ -915,10 +915,7 @@ fn dispatch_tool(
 
 fn parse_args<T: for<'de> Deserialize<'de>>(tool_name: &str, value: Value) -> Result<T, FsError> {
     serde_json::from_value(value).map_err(|e| {
-        FsError::ValidationError(format!(
-            "Invalid arguments for tool {}: {}",
-            tool_name, e
-        ))
+        FsError::ValidationError(format!("Invalid arguments for tool {}: {}", tool_name, e))
     })
 }
 
@@ -1130,7 +1127,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "edit_file",
             title: "Edit File",
-            description: "Make selective line-based edits to a text file with exact and whitespace-normalized matching, returning a git-style unified diff.",
+            description: "Make selective line-based edits to a text file with exact and whitespace-normalized matching, returning a git-style unified diff. Only line endings, and leading and trailing whitespace on whole lines, may differ. Whitespace inside a line must match.",
             input_schema: json!({
                 "$schema": JSON_SCHEMA_2020_12,
                 "type": "object",

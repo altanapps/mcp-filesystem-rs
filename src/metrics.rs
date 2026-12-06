@@ -120,10 +120,12 @@ impl MetricsRegistry {
     ) {
         {
             let mut guard = self.inner.lock().expect("metrics mutex poisoned");
-            guard
-                .entry(tool.to_string())
-                .or_default()
-                .record(duration, bytes, is_error, is_cancelled);
+            guard.entry(tool.to_string()).or_default().record(
+                duration,
+                bytes,
+                is_error,
+                is_cancelled,
+            );
         }
 
         if self.log_stderr {

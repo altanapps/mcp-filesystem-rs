@@ -48,68 +48,123 @@ fn main() {
     let big_log = root.join("large.log");
     let scratch_file = root.join("scratch_write.txt");
 
-    let read_small = bench_tool(&mut stdin, &mut stdout, &mut next_id, 200, "read_text_file", || {
-        json!({ "path": small_file.to_string_lossy() })
-    });
+    let read_small = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        200,
+        "read_text_file",
+        || json!({ "path": small_file.to_string_lossy() }),
+    );
     print_row("read_text_file (small ~1 KB)", &read_small);
 
-    let tail_big = bench_tool(&mut stdin, &mut stdout, &mut next_id, 100, "read_text_file", || {
-        json!({ "path": big_log.to_string_lossy(), "tail": 25 })
-    });
+    let tail_big = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        100,
+        "read_text_file",
+        || json!({ "path": big_log.to_string_lossy(), "tail": 25 }),
+    );
     print_row("read_text_file (2 MiB log, tail=25)", &tail_big);
 
-    let head_big = bench_tool(&mut stdin, &mut stdout, &mut next_id, 100, "read_text_file", || {
-        json!({ "path": big_log.to_string_lossy(), "head": 25 })
-    });
+    let head_big = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        100,
+        "read_text_file",
+        || json!({ "path": big_log.to_string_lossy(), "head": 25 }),
+    );
     print_row("read_text_file (2 MiB log, head=25)", &head_big);
 
-    let write_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 50, "write_file", || {
-        json!({
-            "path": scratch_file.to_string_lossy(),
-            "content": "fn hello() {\n    println!(\"benchmark\");\n}\n"
-        })
-    });
+    let write_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        50,
+        "write_file",
+        || {
+            json!({
+                "path": scratch_file.to_string_lossy(),
+                "content": "fn hello() {\n    println!(\"benchmark\");\n}\n"
+            })
+        },
+    );
     print_row("write_file (atomic temp+sync+rename)", &write_samples);
 
-    let edit_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 50, "edit_file", || {
-        json!({
-            "path": scratch_file.to_string_lossy(),
-            "edits": [{ "oldText": "println!(\"benchmark\");", "newText": "println!(\"benchmark\");" }],
-            "dryRun": true
-        })
-    });
+    let edit_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        50,
+        "edit_file",
+        || {
+            json!({
+                "path": scratch_file.to_string_lossy(),
+                "edits": [{ "oldText": "println!(\"benchmark\");", "newText": "println!(\"benchmark\");" }],
+                "dryRun": true
+            })
+        },
+    );
     print_row("edit_file (diff dryRun)", &edit_samples);
 
-    let list_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 100, "list_directory", || {
-        json!({ "path": root.to_string_lossy() })
-    });
+    let list_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        100,
+        "list_directory",
+        || json!({ "path": root.to_string_lossy() }),
+    );
     print_row("list_directory (root)", &list_samples);
 
-    let tree_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 30, "directory_tree", || {
-        json!({
-            "path": root.to_string_lossy(),
-            "excludePatterns": ["node_modules", ".git"],
-            "maxDepth": 4,
-            "maxEntries": 1000
-        })
-    });
+    let tree_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        30,
+        "directory_tree",
+        || {
+            json!({
+                "path": root.to_string_lossy(),
+                "excludePatterns": ["node_modules", ".git"],
+                "maxDepth": 4,
+                "maxEntries": 1000
+            })
+        },
+    );
     print_row("directory_tree (1000 entries cap)", &tree_samples);
 
-    let search_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 30, "search_files", || {
-        json!({
-            "path": root.to_string_lossy(),
-            "pattern": "**/*file_007.rs"
-        })
-    });
+    let search_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        30,
+        "search_files",
+        || {
+            json!({
+                "path": root.to_string_lossy(),
+                "pattern": "**/*file_007.rs"
+            })
+        },
+    );
     print_row("search_files (2,000 files, parallel)", &search_samples);
 
-    let grep_samples = bench_tool(&mut stdin, &mut stdout, &mut next_id, 20, "grep_files", || {
-        json!({
-            "path": root.to_string_lossy(),
-            "query": "NEEDLE_TOKEN_42",
-            "maxMatches": 50
-        })
-    });
+    let grep_samples = bench_tool(
+        &mut stdin,
+        &mut stdout,
+        &mut next_id,
+        20,
+        "grep_files",
+        || {
+            json!({
+                "path": root.to_string_lossy(),
+                "query": "NEEDLE_TOKEN_42",
+                "maxMatches": 50
+            })
+        },
+    );
     print_row("grep_files (2,000 files, parallel)", &grep_samples);
 
     // Fetch live server-side telemetry via get_metrics
@@ -238,7 +293,7 @@ fn build_fixture(num_files: usize) -> TempDir {
                 if created >= num_files {
                     break 'outer;
                 }
-                let marker = if created % 100 == 0 {
+                let marker = if created.is_multiple_of(100) {
                     "NEEDLE_TOKEN_42"
                 } else {
                     "regular_symbol"
@@ -257,8 +312,11 @@ fn build_fixture(num_files: usize) -> TempDir {
     let nm = root.join("node_modules/fake_dep");
     fs::create_dir_all(&nm).unwrap();
     for i in 0..500 {
-        fs::write(nm.join(format!("mod_{:03}.js", i)), "export const x = 'NEEDLE_TOKEN_42';\n")
-            .unwrap();
+        fs::write(
+            nm.join(format!("mod_{:03}.js", i)),
+            "export const x = 'NEEDLE_TOKEN_42';\n",
+        )
+        .unwrap();
     }
 
     // 2 MiB log file for head/tail benchmarks

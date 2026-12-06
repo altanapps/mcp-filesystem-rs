@@ -267,7 +267,8 @@ fn build_tree_recursive(
             rel_display.join(&name)
         };
 
-        if excludes_all.is_match(&child_rel) || (is_dir && excludes_dirs_only.is_match(&child_rel)) {
+        if excludes_all.is_match(&child_rel) || (is_dir && excludes_dirs_only.is_match(&child_rel))
+        {
             continue;
         }
 
@@ -339,7 +340,10 @@ pub fn get_file_info(sandbox: &Sandbox, path: &str, cancel: &CancelToken) -> FsR
     let (permissions, hard_links) = {
         use cap_std::fs::MetadataExt;
         use cap_std::fs::PermissionsExt;
-        (format!("{:o}", meta.permissions().mode() & 0o777), meta.nlink())
+        (
+            format!("{:o}", meta.permissions().mode() & 0o777),
+            meta.nlink(),
+        )
     };
     #[cfg(not(unix))]
     let (permissions, hard_links) = (
@@ -426,10 +430,10 @@ pub fn build_globset(patterns: &[String]) -> FsResult<GlobSet> {
                 .build()
                 .map_err(|e| FsError::InvalidInput(format!("Invalid glob '{}': {}", pat, e)))?;
             builder.add(glob);
-            if let Some(dir_prefix) = pat.strip_suffix("/**") {
-                if let Ok(g) = GlobBuilder::new(dir_prefix).literal_separator(true).build() {
-                    builder.add(g);
-                }
+            if let Some(dir_prefix) = pat.strip_suffix("/**")
+                && let Ok(g) = GlobBuilder::new(dir_prefix).literal_separator(true).build()
+            {
+                builder.add(g);
             }
         }
     }

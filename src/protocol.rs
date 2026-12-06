@@ -82,12 +82,7 @@ impl JsonRpcResponse {
         }
     }
 
-    pub fn err_with_data(
-        id: Value,
-        code: i64,
-        message: impl Into<String>,
-        data: Value,
-    ) -> Self {
+    pub fn err_with_data(id: Value, code: i64, message: impl Into<String>, data: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION,
             id,
@@ -143,9 +138,7 @@ pub enum ToolContent {
         mime_type: String,
     },
     #[serde(rename = "resource")]
-    Resource {
-        resource: EmbeddedBlobResource,
-    },
+    Resource { resource: EmbeddedBlobResource },
 }
 
 #[derive(Debug, Clone, Serialize)]

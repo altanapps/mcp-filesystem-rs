@@ -1,0 +1,8 @@
+target/
+.git/
+.github/
+scripts/
+examples/
+tests/
+*.log
+.DS_Store

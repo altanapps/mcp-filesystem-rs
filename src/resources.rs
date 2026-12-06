@@ -35,7 +35,11 @@ fn resource_not_found(id: Value, uri: &str, message: impl Into<String>) -> JsonR
     JsonRpcResponse::err_with_data(id, RESOURCE_NOT_FOUND_CODE, message, json!({ "uri": uri }))
 }
 
-pub fn handle_read_resource(sandbox: &Sandbox, id: Value, params: Option<&Value>) -> JsonRpcResponse {
+pub fn handle_read_resource(
+    sandbox: &Sandbox,
+    id: Value,
+    params: Option<&Value>,
+) -> JsonRpcResponse {
     let Some(uri) = params.and_then(|p| p.get("uri")).and_then(|v| v.as_str()) else {
         return JsonRpcResponse::err(id, -32602, "Missing required parameter 'uri'");
     };
@@ -61,7 +65,11 @@ pub fn handle_read_resource(sandbox: &Sandbox, id: Value, params: Option<&Value>
         Ok(r) => r,
         Err(FsError::AccessDenied(msg)) => return JsonRpcResponse::err(id, -32602, msg),
         Err(FsError::BrokenSymlink(p)) => {
-            return resource_not_found(id, uri, format!("Resource not found (broken symlink): {}", p));
+            return resource_not_found(
+                id,
+                uri,
+                format!("Resource not found (broken symlink): {}", p),
+            );
         }
         Err(FsError::NotFound(msg)) => return resource_not_found(id, uri, msg),
         Err(FsError::PosixIo(msg)) if msg.starts_with("ENOTDIR:") => {
@@ -136,16 +144,15 @@ pub fn handle_read_resource(sandbox: &Sandbox, id: Value, params: Option<&Value>
 
 fn build_resource_content(uri: &str, file_path: &Path, bytes: &[u8]) -> Value {
     let known = mime_by_extension(file_path);
-    if known.is_none() || known.map(is_textual_mime).unwrap_or(false) {
-        if !bytes.contains(&0) {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                return json!({
-                    "uri": uri,
-                    "mimeType": known.unwrap_or("text/plain"),
-                    "text": text
-                });
-            }
-        }
+    if (known.is_none() || known.map(is_textual_mime).unwrap_or(false))
+        && !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return json!({
+            "uri": uri,
+            "mimeType": known.unwrap_or("text/plain"),
+            "text": text
+        });
     }
 
     json!({

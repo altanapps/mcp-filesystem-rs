@@ -82,7 +82,7 @@ pub fn grep_files(
         .map_err(|e| FsError::InvalidInput(format!("Invalid regex '{}': {}", opts.query, e)))?;
 
     let includes = match &opts.include_pattern {
-        Some(p) if !p.trim().is_empty() => Some(build_globset(&[p.clone()])?),
+        Some(p) if !p.trim().is_empty() => Some(build_globset(std::slice::from_ref(p))?),
         _ => None,
     };
     let excludes = build_globset(&opts.exclude_patterns)?;
@@ -195,10 +195,11 @@ pub fn grep_files(
                 return WalkState::Continue;
             }
 
-            if let Some(ref inc) = includes {
-                if !inc.is_match(rel) && !inc.is_match(name) {
-                    return WalkState::Continue;
-                }
+            if let Some(ref inc) = includes
+                && !inc.is_match(rel)
+                && !inc.is_match(name)
+            {
+                return WalkState::Continue;
             }
 
             files_scanned.fetch_add(1, Ordering::Relaxed);
@@ -262,7 +263,9 @@ pub fn grep_files(
         return Err(FsError::Cancelled);
     }
 
-    let mut matches = matches_acc.into_inner().expect("grep matches mutex poisoned");
+    let mut matches = matches_acc
+        .into_inner()
+        .expect("grep matches mutex poisoned");
     matches.sort_by(|a, b| {
         a.path
             .cmp(&b.path)

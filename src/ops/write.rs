@@ -105,13 +105,13 @@ pub fn append_file(
     }
 
     // Stat BEFORE open so FIFOs never block and directories get a clear error
-    if let Ok(meta) = resolved.root.dir.symlink_metadata(resolved.cap_path()) {
-        if !meta.is_file() {
-            return Err(FsError::InvalidInput(format!(
-                "Refusing to append: not a regular file: {}",
-                abs_display
-            )));
-        }
+    if let Ok(meta) = resolved.root.dir.symlink_metadata(resolved.cap_path())
+        && !meta.is_file()
+    {
+        return Err(FsError::InvalidInput(format!(
+            "Refusing to append: not a regular file: {}",
+            abs_display
+        )));
     }
 
     let mut opts = OpenOptions::new();
@@ -208,12 +208,12 @@ pub fn copy_file(
 
     let copied = match std::io::copy(&mut src_file, &mut dst_file) {
         Ok(n) => {
-            if sandbox.fsync_writes() {
-                if let Err(err) = dst_file.sync_data() {
-                    drop(dst_file);
-                    let _ = dst.root.dir.remove_file(dst.cap_path());
-                    return Err(map_cap_io_err(err, "fsync", &dst_display));
-                }
+            if sandbox.fsync_writes()
+                && let Err(err) = dst_file.sync_data()
+            {
+                drop(dst_file);
+                let _ = dst.root.dir.remove_file(dst.cap_path());
+                return Err(map_cap_io_err(err, "fsync", &dst_display));
             }
             // Preserve permissions and modification time on best-effort basis
             let _ = dst_file.set_permissions(src_perms);
@@ -376,11 +376,7 @@ pub fn edit_file(
 }
 
 /// Create a directory (and any missing parents) inside the capability sandbox.
-pub fn create_directory(
-    sandbox: &Sandbox,
-    path: &str,
-    cancel: &CancelToken,
-) -> FsResult<PathBuf> {
+pub fn create_directory(sandbox: &Sandbox, path: &str, cancel: &CancelToken) -> FsResult<PathBuf> {
     if cancel.is_cancelled() {
         return Err(FsError::Cancelled);
     }
@@ -420,8 +416,8 @@ pub fn move_file(
     // Prevent moving a directory into its own subtree (#5555)
     if dst.abs_path.starts_with(&src.abs_path) && dst.abs_path != src.abs_path {
         return Err(FsError::InvalidInput(format!(
-            "Cannot move a directory into itself: {} -> {}",
-            src_display, dst_display
+            "Cannot move a directory into itself: {} is inside {}",
+            dst_display, src_display
         )));
     }
 
@@ -503,7 +499,12 @@ fn fence_diff(body: &str) -> String {
         }
     }
     let fence: String = "`".repeat(fence_len);
-    format!("{}diff\n{}\n{}\n\n", fence, body.trim_end_matches('\n'), fence)
+    format!(
+        "{}diff\n{}\n{}\n\n",
+        fence,
+        body.trim_end_matches('\n'),
+        fence
+    )
 }
 
 #[allow(dead_code)]
@@ -536,13 +537,9 @@ fn atomic_write_in_dir(
         .open_with(&tmp_rel, &opts)
         .map_err(|e| map_cap_io_err(e, "open", hint))?;
 
-    let write_res = tmp_file.write_all(data).and_then(|_| {
-        if fsync {
-            tmp_file.sync_data()
-        } else {
-            Ok(())
-        }
-    });
+    let write_res = tmp_file
+        .write_all(data)
+        .and_then(|_| if fsync { tmp_file.sync_data() } else { Ok(()) });
     if let Err(err) = write_res {
         drop(tmp_file);
         let _ = dir.remove_file(&tmp_rel);
@@ -612,7 +609,8 @@ fn replace_whitespace_normalized(
 
         // Handle empty newText when oldText ends with '\n': delete matched lines + their newline
         if old_has_trailing_nl && new_text.is_empty() {
-            let mut out_lines: Vec<String> = Vec::with_capacity(content_lines.len() - old_lines.len());
+            let mut out_lines: Vec<String> =
+                Vec::with_capacity(content_lines.len() - old_lines.len());
             for l in &content_lines[..i] {
                 out_lines.push((*l).to_string());
             }
@@ -630,7 +628,8 @@ fn replace_whitespace_normalized(
         };
 
         let replacement_lines: Vec<&str> = new_core.split('\n').collect();
-        let mut edit_sample: Vec<&str> = Vec::with_capacity(old_lines.len() + replacement_lines.len());
+        let mut edit_sample: Vec<&str> =
+            Vec::with_capacity(old_lines.len() + replacement_lines.len());
         edit_sample.extend_from_slice(&old_lines);
         edit_sample.extend_from_slice(&replacement_lines);
         let edit_unit = indent_unit(&edit_sample);
@@ -641,7 +640,13 @@ fn replace_whitespace_normalized(
             .enumerate()
             .map(|(j, line)| {
                 let k = j.min(old_lines.len() - 1);
-                reindent_line(line, content_lines[i + k], old_lines[k], &edit_unit, &file_unit)
+                reindent_line(
+                    line,
+                    content_lines[i + k],
+                    old_lines[k],
+                    &edit_unit,
+                    &file_unit,
+                )
             })
             .collect();
 
@@ -713,15 +718,23 @@ fn format_no_match_error(
         .map(|(i, l)| format!("{:>width$}: {}", i + 1, l, width = width))
         .collect();
 
-    let reason = detail.unwrap_or("No matching text was found in the file.");
+    let after_note = if edit_num > 1 {
+        ", after the earlier edits in this call"
+    } else {
+        ""
+    };
+    let reason = detail.unwrap_or(
+        "oldText must match the file's text exactly; only line endings, and leading and trailing whitespace on whole lines, may differ. No edits were applied.",
+    );
     format!(
-        "Could not find exact match for edit {} of {}. {}\n\noldText:\n{}\n\nClosest text in the file (lines 1-{} of {}):\n{}\n",
+        "Could not find exact match for edit {} of {}. {}\n\noldText:\n{}\n\nClosest text in the file (lines 1-{} of {}{}):\n{}\n",
         edit_num,
         total_edits,
         reason,
         old_text,
         end_idx,
         disp_total,
+        after_note,
         snippet.join("\n")
     )
 }

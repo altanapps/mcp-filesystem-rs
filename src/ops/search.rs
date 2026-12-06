@@ -107,8 +107,13 @@ pub fn search_files(
                 Ok(e) => e,
                 Err(err) => {
                     if let Some(p) = extract_ignore_error_path(&err) {
+                        let code = extract_ignore_error_code(&err);
+                        let formatted = match code {
+                            Some(c) => format!("{} ({})", p, c),
+                            None => p,
+                        };
                         let mut guard = unreadable.lock().expect("unreadable mutex poisoned");
-                        guard.push(format!("{}: {}", p, err));
+                        guard.push(formatted);
                     }
                     return WalkState::Continue;
                 }
@@ -185,8 +190,25 @@ fn extract_ignore_error_path(err: &ignore::Error) -> Option<String> {
     }
 }
 
+fn extract_ignore_error_code(err: &ignore::Error) -> Option<&'static str> {
+    match err {
+        ignore::Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::PermissionDenied => Some("EACCES"),
+            std::io::ErrorKind::NotFound => Some("ENOENT"),
+            _ => None,
+        },
+        ignore::Error::WithPath { err, .. } | ignore::Error::WithDepth { err, .. } => {
+            extract_ignore_error_code(err)
+        }
+        ignore::Error::Partial(errs) => errs.iter().find_map(extract_ignore_error_code),
+        _ => None,
+    }
+}
+
 /// Split exclude patterns into (matches files & dirs, matches directories only — for `foo/**` patterns).
-pub fn build_exclude_matchers(patterns: &[String]) -> FsResult<(globset::GlobSet, globset::GlobSet)> {
+pub fn build_exclude_matchers(
+    patterns: &[String],
+) -> FsResult<(globset::GlobSet, globset::GlobSet)> {
     let mut all_builder = GlobSetBuilder::new();
     let mut dir_builder = GlobSetBuilder::new();
     for pat in patterns {

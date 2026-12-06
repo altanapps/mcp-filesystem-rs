@@ -42,6 +42,14 @@ cargo build --release
 # Endpoint: http://127.0.0.1:3001/mcp
 ```
 
+### Run (Docker)
+```bash
+docker build -t mcp-filesystem-rs .
+docker run -i --rm \
+  --mount type=bind,src=/path/to/allowed/dir,dst=/workspace \
+  mcp-filesystem-rs /workspace
+```
+
 ### CLI Flags
 ```text
 --transport <MODE>        stdio (default) or streamable-http
