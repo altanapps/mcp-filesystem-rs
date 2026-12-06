@@ -407,6 +407,252 @@ fn test_jsonrpc_protocol_over_channel_transport() {
 }
 
 #[test]
+fn test_append_file_and_copy_file() {
+    let tmp = TempDir::new().unwrap();
+    let server = make_server(&tmp, false);
+
+    let log_path = tmp.path().join("events.log");
+    let log_str = log_path.to_string_lossy().into_owned();
+
+    // append_file creates file if missing and appends verbatim (no auto-newline)
+    call_ok(
+        &server,
+        "append_file",
+        json!({ "path": log_str, "content": "first" }),
+    );
+    call_ok(
+        &server,
+        "append_file",
+        json!({ "path": log_str, "content": "-second\n" }),
+    );
+    assert_eq!(
+        call_ok(&server, "read_text_file", json!({ "path": log_str })),
+        "first-second\n"
+    );
+
+    // copy_file succeeds to a new destination
+    let copy_path = tmp.path().join("events_copy.log");
+    let copy_str = copy_path.to_string_lossy().into_owned();
+    call_ok(
+        &server,
+        "copy_file",
+        json!({ "source": log_str, "destination": copy_str }),
+    );
+    assert_eq!(
+        call_ok(&server, "read_text_file", json!({ "path": copy_str })),
+        "first-second\n"
+    );
+
+    // copy_file refuses to overwrite existing destination
+    let err = call_err(
+        &server,
+        "copy_file",
+        json!({ "source": log_str, "destination": copy_str }),
+    );
+    assert!(err.contains("already exists"));
+}
+
+#[test]
+fn test_directory_tree_depth_cutoff() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
+    fs::write(tmp.path().join("a/b/c/leaf.txt"), "hi").unwrap();
+    let server = make_server(&tmp, false);
+
+    // depth: 1 lists top-level directory without a children array
+    let d1 = call_ok(
+        &server,
+        "directory_tree",
+        json!({ "path": tmp.path().to_string_lossy(), "depth": 1 }),
+    );
+    let v1: Value = serde_json::from_str(&d1).unwrap();
+    let arr1 = v1.as_array().unwrap();
+    assert_eq!(arr1.len(), 1);
+    assert_eq!(arr1[0]["name"], "a");
+    assert!(arr1[0].get("children").is_none());
+
+    // maxDepth alias works identically
+    let d2 = call_ok(
+        &server,
+        "directory_tree",
+        json!({ "path": tmp.path().to_string_lossy(), "maxDepth": 2 }),
+    );
+    let v2: Value = serde_json::from_str(&d2).unwrap();
+    let arr2 = v2.as_array().unwrap();
+    assert_eq!(arr2[0]["children"][0]["name"], "b");
+    assert!(arr2[0]["children"][0].get("children").is_none());
+}
+
+#[test]
+fn test_read_only_hides_write_tools_in_tools_list() {
+    let tmp = TempDir::new().unwrap();
+    let server = Arc::new(make_server(&tmp, true));
+    let resp = server
+        .handle_stateless_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }))
+        .unwrap();
+    let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+
+    assert!(names.contains(&"read_text_file"));
+    assert!(names.contains(&"grep_files"));
+    assert!(!names.contains(&"write_file"));
+    assert!(!names.contains(&"append_file"));
+    assert!(!names.contains(&"copy_file"));
+    assert!(!names.contains(&"edit_file"));
+    assert!(!names.contains(&"move_file"));
+    assert!(!names.contains(&"create_directory"));
+}
+
+#[test]
+fn test_server_initiated_roots_list_and_confine_roots() {
+    let root_a = TempDir::new().unwrap();
+    let root_b = TempDir::new().unwrap();
+    fs::write(root_a.path().join("ok.txt"), "from dynamic root").unwrap();
+    fs::write(root_b.path().join("outside.txt"), "blocked").unwrap();
+
+    // Start server with 0 CLI dirs; wait for client MCP Roots via server->client roots/list
+    let sandbox = Arc::new(Sandbox::new(vec![], false, None).unwrap());
+    let server = Arc::new(McpServer::new(sandbox, Arc::new(MetricsRegistry::new(false))));
+    let (transport, client) = ChannelTransport::pair();
+
+    let server_clone = Arc::clone(&server);
+    let handle = thread::spawn(move || {
+        server_clone.run(transport).unwrap();
+    });
+
+    // 1. initialize advertising roots capability
+    client
+        .tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "roots": { "listChanged": true } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let _init: Value = serde_json::from_str(&client.rx.recv().unwrap()).unwrap();
+
+    // 2. notifications/initialized triggers server->client roots/list request
+    client
+        .tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let roots_req: Value = serde_json::from_str(&client.rx.recv().unwrap()).unwrap();
+    assert_eq!(roots_req["method"], "roots/list");
+    let roots_req_id = roots_req["id"].clone();
+
+    // 3. Send tools/call BEFORE answering roots/list (tests barrier synchronization)
+    client
+        .tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_text_file",
+                    "arguments": { "path": root_a.path().join("ok.txt").to_string_lossy() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // 4. Answer roots/list with root_a
+    let uri = format!("file://{}", root_a.path().display());
+    client
+        .tx
+        .send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": roots_req_id,
+                "result": { "roots": [{ "uri": uri, "name": "workspace" }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let call_resp: Value = serde_json::from_str(&client.rx.recv().unwrap()).unwrap();
+    assert_eq!(call_resp["id"], 2);
+    assert_eq!(call_resp["result"]["content"][0]["text"], "from dynamic root");
+
+    drop(client.tx);
+    handle.join().unwrap();
+
+    // Verify --confine-roots blocks client roots outside initial CLI dir
+    let confined = Sandbox::new(
+        vec![RootConfig {
+            path: root_a.path().to_path_buf(),
+            read_only: false,
+        }],
+        false,
+        None,
+    )
+    .unwrap()
+    .with_confine_roots(true);
+    let outside_uri = format!("file://{}", root_b.path().display());
+    let applied = confined.update_roots_from_uris(&[outside_uri], false).unwrap();
+    // Should retain root_a and NOT include root_b
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0], fs::canonicalize(root_a.path()).unwrap());
+}
+
+#[test]
+fn test_streamable_http_origin_policy_and_stateless_dispatch() {
+    use mcp_filesystem_rs::http::is_allowed_localhost_origin;
+
+    assert!(is_allowed_localhost_origin("http://localhost"));
+    assert!(is_allowed_localhost_origin("http://localhost:3000"));
+    assert!(is_allowed_localhost_origin("https://127.0.0.1:8080"));
+    assert!(is_allowed_localhost_origin("http://[::1]:5173"));
+    assert!(!is_allowed_localhost_origin("https://evil.example.com"));
+    assert!(!is_allowed_localhost_origin("http://localhost.evil.com"));
+    assert!(!is_allowed_localhost_origin("http://localhost@evil.com"));
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("http.txt"), "hello http").unwrap();
+    let server = Arc::new(make_server(&tmp, false));
+
+    // Stateless JSON-RPC dispatch used by POST /mcp
+    let resp = server
+        .handle_stateless_value(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "read_text_file",
+                "arguments": { "path": tmp.path().join("http.txt").to_string_lossy() }
+            }
+        }))
+        .unwrap();
+    assert_eq!(resp.id, 99);
+    assert_eq!(resp.result.unwrap()["content"][0]["text"], "hello http");
+
+    // Notification returns None -> HTTP 202 Accepted
+    let notif = server.handle_stateless_value(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+    assert!(notif.is_none());
+}
+
+#[test]
 fn test_cancellation_token_aborts_immediately() {
     let tmp = TempDir::new().unwrap();
     fs::write(tmp.path().join("a.txt"), "abc").unwrap();

@@ -45,6 +45,11 @@ impl ResolvedPath {
 /// Capability-based filesystem sandbox managing one or more allowed root directories.
 pub struct Sandbox {
     roots: RwLock<Vec<Arc<RootEntry>>>,
+    /// Original CLI-configured roots kept for `--confine-roots` enforcement.
+    cli_root_paths: Vec<PathBuf>,
+    /// Read-only CLI directories preserved across dynamic root refreshes.
+    read_only_root_paths: Vec<PathBuf>,
+    confine_roots: bool,
     global_read_only: bool,
     max_read_bytes: u64,
     fsync_writes: bool,
@@ -76,8 +81,19 @@ impl Sandbox {
                 .cmp(&a.canonical_path.components().count())
         });
 
+        let cli_root_paths: Vec<PathBuf> =
+            entries.iter().map(|r| r.canonical_path.clone()).collect();
+        let read_only_root_paths: Vec<PathBuf> = entries
+            .iter()
+            .filter(|r| r.read_only)
+            .map(|r| r.canonical_path.clone())
+            .collect();
+
         Ok(Self {
             roots: RwLock::new(entries),
+            cli_root_paths,
+            read_only_root_paths,
+            confine_roots: false,
             global_read_only,
             max_read_bytes: max_read_bytes.unwrap_or(Self::DEFAULT_MAX_READ_BYTES),
             fsync_writes: false,
@@ -89,8 +105,18 @@ impl Sandbox {
         self
     }
 
+    pub fn with_confine_roots(mut self, enabled: bool) -> Self {
+        self.confine_roots = enabled;
+        self
+    }
+
     pub fn fsync_writes(&self) -> bool {
         self.fsync_writes
+    }
+
+    pub fn has_allowed_directories(&self) -> bool {
+        let guard = self.roots.read().expect("roots rwlock poisoned");
+        !guard.is_empty()
     }
 
     pub fn max_read_bytes(&self) -> u64 {
@@ -101,17 +127,46 @@ impl Sandbox {
         self.global_read_only
     }
 
-    /// Replace allowed roots dynamically (e.g., from MCP `roots/list` notifications).
-    pub fn update_roots_from_uris(&self, uris: &[String]) -> FsResult<Vec<PathBuf>> {
+    /// Replace allowed roots dynamically (e.g., from MCP `roots/list` responses).
+    /// When `confine_roots` is enabled, any client root outside the initial CLI directories is ignored.
+    /// When `allow_empty_replace` is true (client roots already in force), an empty result revokes access.
+    pub fn update_roots_from_uris(
+        &self,
+        uris: &[String],
+        allow_empty_replace: bool,
+    ) -> FsResult<Vec<PathBuf>> {
         let mut new_entries = Vec::new();
         for uri in uris {
             let Some(path) = parse_file_uri(uri) else {
                 continue;
             };
-            if let Ok(entry) = open_root(&path, self.global_read_only) {
-                new_entries.push(Arc::new(entry));
+            let Ok(mut entry) = open_root(&path, self.global_read_only) else {
+                continue;
+            };
+            if self.confine_roots
+                && !self
+                    .cli_root_paths
+                    .iter()
+                    .any(|cli_root| entry.canonical_path.starts_with(cli_root))
+            {
+                continue;
             }
+            if !entry.read_only
+                && self
+                    .read_only_root_paths
+                    .iter()
+                    .any(|ro| entry.canonical_path.starts_with(ro))
+            {
+                entry.read_only = true;
+            }
+            new_entries.push(Arc::new(entry));
         }
+
+        if new_entries.is_empty() && !allow_empty_replace {
+            // Keep existing CLI roots when initial client roots list has no valid entries
+            return Ok(self.allowed_directories());
+        }
+
         new_entries.sort_by(|a, b| {
             b.canonical_path
                 .components()

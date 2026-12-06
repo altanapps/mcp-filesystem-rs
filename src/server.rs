@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,13 +20,121 @@ use crate::ops::read::{
     ReadTextOptions, read_media_file, read_multiple_files, read_text_file,
 };
 use crate::ops::search::{SearchOptions, search_files};
-use crate::ops::write::{EditOperation, create_directory, edit_file, move_file, write_file};
+use crate::ops::write::{
+    EditOperation, append_file, copy_file, create_directory, edit_file, move_file, write_file,
+};
 use crate::protocol::{
-    CallToolResult, DEFAULT_PROTOCOL_VERSION, JsonRpcRequest, JsonRpcResponse, ToolContent,
-    ToolDefinition,
+    CallToolResult, DEFAULT_PROTOCOL_VERSION, JsonRpcMessage, JsonRpcResponse,
+    JsonRpcServerRequest, ToolAnnotations, ToolContent, ToolDefinition,
 };
 use crate::sandbox::Sandbox;
 use crate::transport::Transport;
+
+/// Tracks pending server-initiated `roots/list` refreshes so in-flight tool calls
+/// wait for the newest roots list before validating paths.
+struct RootsSyncState {
+    generation: u64,
+    pending_request_id: Option<String>,
+    pending_generation: Option<u64>,
+    roots_in_force: bool,
+}
+
+struct RootsBarrier {
+    state: Mutex<RootsSyncState>,
+    condvar: Condvar,
+}
+
+impl RootsBarrier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RootsSyncState {
+                generation: 0,
+                pending_request_id: None,
+                pending_generation: None,
+                roots_in_force: false,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    /// Begin a new `roots/list` refresh, returning the server request ID to send.
+    fn begin_refresh(&self) -> String {
+        let mut st = self.state.lock().expect("roots barrier mutex poisoned");
+        st.generation += 1;
+        let generation = st.generation;
+        let req_id = format!("roots-{}", generation);
+        st.pending_request_id = Some(req_id.clone());
+        st.pending_generation = Some(generation);
+        req_id
+    }
+
+    /// Handle a client JSON-RPC response if its ID matches a server-initiated `roots/list` request.
+    /// Returns `true` if the message was consumed as a roots response.
+    fn try_complete_response(&self, msg: &JsonRpcMessage, sandbox: &Sandbox) -> bool {
+        let Some(ref id_val) = msg.id else {
+            return false;
+        };
+        let Some(id_str) = id_val.as_str() else {
+            return false;
+        };
+        if !id_str.starts_with("roots-") {
+            return false;
+        }
+
+        let mut st = self.state.lock().expect("roots barrier mutex poisoned");
+        let is_current = st.pending_request_id.as_deref() == Some(id_str);
+        if is_current {
+            if msg.error.is_none() {
+                if let Some(roots_arr) = msg
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("roots"))
+                    .and_then(|v| v.as_array())
+                {
+                    let uris: Vec<String> = roots_arr
+                        .iter()
+                        .filter_map(|item| item.get("uri").and_then(|u| u.as_str()))
+                        .map(|s| s.to_string())
+                        .collect();
+                    let allow_empty = st.roots_in_force;
+                    if let Ok(applied) = sandbox.update_roots_from_uris(&uris, allow_empty) {
+                        if !applied.is_empty() || allow_empty {
+                            st.roots_in_force = true;
+                        }
+                    }
+                }
+            }
+            st.pending_request_id = None;
+            st.pending_generation = None;
+            self.condvar.notify_all();
+        }
+        true
+    }
+
+    /// Wait until any pending `roots/list` refresh settles (bounded by timeout).
+    fn wait_settled(&self) {
+        let mut st = self.state.lock().expect("roots barrier mutex poisoned");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.pending_request_id.is_some() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                // Release barrier on timeout so a non-responsive client cannot deadlock forever
+                st.pending_request_id = None;
+                st.pending_generation = None;
+                break;
+            };
+            let (guard, timeout_res) = self
+                .condvar
+                .wait_timeout(st, remaining)
+                .expect("roots barrier condvar poisoned");
+            st = guard;
+            if timeout_res.timed_out() {
+                st.pending_request_id = None;
+                st.pending_generation = None;
+                break;
+            }
+        }
+    }
+}
 
 pub struct McpServer {
     sandbox: Arc<Sandbox>,
@@ -51,9 +159,9 @@ impl McpServer {
         &self.metrics
     }
 
-    /// Run the MCP server loop over the given transport until EOF.
+    /// Run the MCP server loop over a bidirectional transport (e.g. `stdio`) until EOF.
     /// Tool calls execute concurrently on background worker threads so slow operations
-    /// never block fast reads or `notifications/cancelled`.
+    /// never block fast reads, `notifications/cancelled`, or `roots/list` responses.
     pub fn run<T: Transport>(&self, transport: T) -> io::Result<()> {
         let (mut reader, mut writer) = transport.split();
         let (out_tx, out_rx) = mpsc::channel::<String>();
@@ -66,50 +174,56 @@ impl McpServer {
             }
         });
 
+        let roots_barrier = Arc::new(RootsBarrier::new());
+        let mut client_supports_roots = false;
         let mut workers = Vec::new();
 
         while let Some(raw_msg) = reader.read_message()? {
-            let req: JsonRpcRequest = match serde_json::from_str(&raw_msg) {
-                Ok(r) => r,
+            let msg: JsonRpcMessage = match serde_json::from_str(&raw_msg) {
+                Ok(m) => m,
                 Err(err) => {
                     let resp = JsonRpcResponse::err(
                         Value::Null,
                         -32700,
                         format!("Parse error: {}", err),
                     );
-                    let _ = out_tx.send(serde_json::to_string(&resp).unwrap_or_default());
+                    send_response(&out_tx, resp);
                     continue;
                 }
             };
 
-            match req.method.as_str() {
-                "initialize" => {
-                    if let Some(id) = req.id {
-                        let requested_version = req
-                            .params
-                            .as_ref()
-                            .and_then(|p| p.get("protocolVersion"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            // Client response to a server-initiated request (e.g., `roots/list`)
+            if msg.method.is_none() {
+                roots_barrier.try_complete_response(&msg, &self.sandbox);
+                continue;
+            }
 
-                        let result = json!({
-                            "protocolVersion": requested_version,
-                            "capabilities": {
-                                "tools": {
-                                    "listChanged": false
-                                }
-                            },
-                            "serverInfo": {
-                                "name": "mcp-filesystem-rs",
-                                "version": env!("CARGO_PKG_VERSION")
-                            }
-                        });
-                        send_response(&out_tx, JsonRpcResponse::ok(id, result));
+            let method = msg.method.as_deref().unwrap_or("");
+            match method {
+                "initialize" => {
+                    client_supports_roots = msg
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("capabilities"))
+                        .and_then(|c| c.get("roots"))
+                        .map(|r| !r.is_null() && r != &Value::Bool(false))
+                        .unwrap_or(false);
+
+                    if let Some(id) = msg.id {
+                        send_response(&out_tx, build_initialize_response(id, msg.params.as_ref()));
                     }
                 }
-                "notifications/initialized" => {}
+                "notifications/initialized" => {
+                    if client_supports_roots {
+                        let req_id = roots_barrier.begin_refresh();
+                        send_server_request(
+                            &out_tx,
+                            JsonRpcServerRequest::new(req_id, "roots/list", json!({})),
+                        );
+                    }
+                }
                 "notifications/cancelled" => {
-                    if let Some(req_id) = req
+                    if let Some(req_id) = msg
                         .params
                         .as_ref()
                         .and_then(|p| p.get("requestId"))
@@ -125,8 +239,8 @@ impl McpServer {
                     }
                 }
                 "notifications/roots/list_changed" => {
-                    // If the client supplies explicit roots directly in params, update immediately.
-                    if let Some(roots_arr) = req
+                    // Support both inline roots push (convenience) and standard server->client `roots/list` pull
+                    if let Some(roots_arr) = msg
                         .params
                         .as_ref()
                         .and_then(|p| p.get("roots"))
@@ -137,24 +251,28 @@ impl McpServer {
                             .filter_map(|item| item.get("uri").and_then(|u| u.as_str()))
                             .map(|s| s.to_string())
                             .collect();
-                        if !uris.is_empty() {
-                            let _ = self.sandbox.update_roots_from_uris(&uris);
-                        }
+                        let _ = self.sandbox.update_roots_from_uris(&uris, true);
+                    } else {
+                        let req_id = roots_barrier.begin_refresh();
+                        send_server_request(
+                            &out_tx,
+                            JsonRpcServerRequest::new(req_id, "roots/list", json!({})),
+                        );
                     }
                 }
                 "ping" => {
-                    if let Some(id) = req.id {
+                    if let Some(id) = msg.id {
                         send_response(&out_tx, JsonRpcResponse::ok(id, json!({})));
                     }
                 }
                 "tools/list" => {
-                    if let Some(id) = req.id {
-                        let result = json!({ "tools": tool_definitions() });
-                        send_response(&out_tx, JsonRpcResponse::ok(id, result));
+                    if let Some(id) = msg.id {
+                        let tools = visible_tool_definitions(self.sandbox.is_global_read_only());
+                        send_response(&out_tx, JsonRpcResponse::ok(id, json!({ "tools": tools })));
                     }
                 }
                 "tools/call" => {
-                    let Some(id) = req.id else {
+                    let Some(id) = msg.id else {
                         continue;
                     };
                     let key = id_key(&id);
@@ -170,13 +288,14 @@ impl McpServer {
                     let sandbox = Arc::clone(&self.sandbox);
                     let metrics = Arc::clone(&self.metrics);
                     let active = Arc::clone(&self.active_requests);
+                    let barrier = Arc::clone(&roots_barrier);
                     let tx = out_tx.clone();
-                    let params = req.params.unwrap_or(Value::Null);
+                    let params = msg.params.unwrap_or(Value::Null);
 
-                    // Clean up finished worker handles periodically to avoid unbounded Vec growth
                     workers.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
 
                     let handle = thread::spawn(move || {
+                        barrier.wait_settled();
                         let response = handle_tool_call(&sandbox, &metrics, id, params, &cancel);
                         {
                             let mut guard = active.lock().expect("active_requests mutex poisoned");
@@ -187,10 +306,14 @@ impl McpServer {
                     workers.push(handle);
                 }
                 other => {
-                    if let Some(id) = req.id {
+                    if let Some(id) = msg.id {
                         send_response(
                             &out_tx,
-                            JsonRpcResponse::err(id, -32601, format!("Method not found: {}", other)),
+                            JsonRpcResponse::err(
+                                id,
+                                -32601,
+                                format!("Method not found: {}", other),
+                            ),
                         );
                     }
                 }
@@ -206,6 +329,43 @@ impl McpServer {
         Ok(())
     }
 
+    /// Process a single stateless JSON-RPC message (used by Streamable HTTP transport).
+    /// Returns `Ok(None)` for pure notifications (which HTTP answers with `202 Accepted`).
+    pub fn handle_stateless_value(&self, value: Value) -> Option<JsonRpcResponse> {
+        let msg: JsonRpcMessage = match serde_json::from_value(value) {
+            Ok(m) => m,
+            Err(err) => {
+                return Some(JsonRpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid request: {}", err),
+                ));
+            }
+        };
+
+        let method = msg.method.as_deref()?;
+        match method {
+            "initialize" => msg
+                .id
+                .map(|id| build_initialize_response(id, msg.params.as_ref())),
+            "notifications/initialized"
+            | "notifications/cancelled"
+            | "notifications/roots/list_changed" => None,
+            "ping" => msg.id.map(|id| JsonRpcResponse::ok(id, json!({}))),
+            "tools/list" => msg.id.map(|id| {
+                let tools = visible_tool_definitions(self.sandbox.is_global_read_only());
+                JsonRpcResponse::ok(id, json!({ "tools": tools }))
+            }),
+            "tools/call" => msg.id.map(|id| {
+                let params = msg.params.unwrap_or(Value::Null);
+                handle_tool_call(&self.sandbox, &self.metrics, id, params, &CancelToken::new())
+            }),
+            other => msg.id.map(|id| {
+                JsonRpcResponse::err(id, -32601, format!("Method not found: {}", other))
+            }),
+        }
+    }
+
     /// Directly invoke a tool programmatically (useful for benchmarks and library callers).
     pub fn call_tool_direct(
         &self,
@@ -217,8 +377,37 @@ impl McpServer {
     }
 }
 
+fn build_initialize_response(id: Value, params: Option<&Value>) -> JsonRpcResponse {
+    let requested_version = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+
+    JsonRpcResponse::ok(
+        id,
+        json!({
+            "protocolVersion": requested_version,
+            "capabilities": {
+                "tools": {
+                    "listChanged": false
+                }
+            },
+            "serverInfo": {
+                "name": "mcp-filesystem-rs",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }),
+    )
+}
+
 fn send_response(tx: &mpsc::Sender<String>, resp: JsonRpcResponse) {
     if let Ok(json) = serde_json::to_string(&resp) {
+        let _ = tx.send(json);
+    }
+}
+
+fn send_server_request(tx: &mpsc::Sender<String>, req: JsonRpcServerRequest) {
+    if let Ok(json) = serde_json::to_string(&req) {
         let _ = tx.send(json);
     }
 }
@@ -370,6 +559,22 @@ fn dispatch_tool(
                 out.bytes_written,
             ))
         }
+        "append_file" => {
+            #[derive(Deserialize)]
+            struct Args {
+                path: String,
+                content: String,
+            }
+            let a: Args = parse_args(args)?;
+            let out = append_file(sandbox, &a.path, &a.content, cancel)?;
+            Ok((
+                CallToolResult::text(format!(
+                    "Successfully appended to {}",
+                    out.path.display()
+                )),
+                out.bytes_written,
+            ))
+        }
         "edit_file" => {
             #[derive(Deserialize)]
             struct Args {
@@ -430,8 +635,8 @@ fn dispatch_tool(
                 path: String,
                 #[serde(rename = "excludePatterns", default)]
                 exclude_patterns: Vec<String>,
-                #[serde(rename = "maxDepth", default = "default_max_depth")]
-                max_depth: usize,
+                #[serde(alias = "maxDepth", default = "default_max_depth")]
+                depth: usize,
                 #[serde(rename = "maxEntries", default = "default_max_entries")]
                 max_entries: usize,
             }
@@ -446,7 +651,7 @@ fn dispatch_tool(
                 sandbox,
                 &a.path,
                 &a.exclude_patterns,
-                a.max_depth,
+                a.depth.max(1),
                 a.max_entries,
                 cancel,
             )?;
@@ -470,6 +675,23 @@ fn dispatch_tool(
                     dst.display()
                 )),
                 0,
+            ))
+        }
+        "copy_file" => {
+            #[derive(Deserialize)]
+            struct Args {
+                source: String,
+                destination: String,
+            }
+            let a: Args = parse_args(args)?;
+            let (src, dst, copied) = copy_file(sandbox, &a.source, &a.destination, cancel)?;
+            Ok((
+                CallToolResult::text(format!(
+                    "Successfully copied {} to {}",
+                    src.display(),
+                    dst.display()
+                )),
+                copied,
             ))
         }
         "search_files" => {
@@ -606,10 +828,29 @@ fn dispatch_tool(
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, FsError> {
-    serde_json::from_value(value).map_err(|e| FsError::InvalidInput(format!("Invalid arguments: {}", e)))
+    serde_json::from_value(value)
+        .map_err(|e| FsError::InvalidInput(format!("Invalid arguments: {}", e)))
+}
+
+pub fn visible_tool_definitions(read_only: bool) -> Vec<ToolDefinition> {
+    let all = tool_definitions();
+    if read_only {
+        all.into_iter()
+            .filter(|t| t.annotations.read_only_hint)
+            .collect()
+    } else {
+        all
+    }
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
+    let ro = ToolAnnotations {
+        read_only_hint: true,
+    };
+    let rw = ToolAnnotations {
+        read_only_hint: false,
+    };
+
     vec![
         ToolDefinition {
             name: "read_text_file",
@@ -625,6 +866,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "read_file",
@@ -638,6 +880,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "read_media_file",
@@ -649,6 +892,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "read_multiple_files",
@@ -660,10 +904,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["paths"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "write_file",
-            description: "Atomically create or overwrite a file (temp file + sync + rename) inside an allowed writable directory.",
+            description: "Atomically create or overwrite a file (temp file + rename, optional --fsync) inside an allowed writable directory.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -672,6 +917,20 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "content"]
             }),
+            annotations: rw.clone(),
+        },
+        ToolDefinition {
+            name: "append_file",
+            description: "Append text verbatim to a file inside an allowed writable directory, creating the file if it does not exist. No newline is added automatically.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+            annotations: rw.clone(),
         },
         ToolDefinition {
             name: "edit_file",
@@ -695,6 +954,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "edits"]
             }),
+            annotations: rw.clone(),
         },
         ToolDefinition {
             name: "create_directory",
@@ -706,6 +966,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: rw.clone(),
         },
         ToolDefinition {
             name: "list_directory",
@@ -717,6 +978,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "list_directory_with_sizes",
@@ -729,20 +991,23 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "directory_tree",
-            description: "Return a bounded recursive JSON tree of files and directories with optional glob exclusions.",
+            description: "Return a bounded recursive JSON tree of files and directories with optional glob exclusions and depth limit.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "excludePatterns": { "type": "array", "items": { "type": "string" }, "default": [] },
-                    "maxDepth": { "type": "integer", "minimum": 1, "default": 10 },
+                    "depth": { "type": "integer", "minimum": 1, "default": 10, "description": "How many levels to descend (1 lists immediate entries; also accepted as maxDepth)" },
+                    "maxDepth": { "type": "integer", "minimum": 1, "description": "Alias for depth" },
                     "maxEntries": { "type": "integer", "minimum": 1, "default": 1000 }
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "move_file",
@@ -755,6 +1020,20 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["source", "destination"]
             }),
+            annotations: rw.clone(),
+        },
+        ToolDefinition {
+            name: "copy_file",
+            description: "Copy a file to a new destination inside allowed writable directories. Fails if the destination already exists.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "destination": { "type": "string" }
+                },
+                "required": ["source", "destination"]
+            }),
+            annotations: rw,
         },
         ToolDefinition {
             name: "search_files",
@@ -771,6 +1050,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "pattern"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "grep_files",
@@ -791,6 +1071,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "query"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "get_file_info",
@@ -802,6 +1083,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "list_allowed_directories",
@@ -810,6 +1092,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {}
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: "get_metrics",
@@ -818,6 +1101,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {}
             }),
+            annotations: ro,
         },
     ]
 }

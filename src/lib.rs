@@ -1,5 +1,6 @@
 pub mod cancel;
 pub mod error;
+pub mod http;
 pub mod metrics;
 pub mod ops;
 pub mod protocol;

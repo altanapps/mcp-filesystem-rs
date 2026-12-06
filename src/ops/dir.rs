@@ -231,28 +231,37 @@ fn build_tree_recursive(
         *count += 1;
 
         if is_dir {
-            let child_cap = if cap_path == Path::new(".") {
-                Path::new(&name).to_path_buf()
+            if depth + 1 >= max_depth {
+                // At the depth cutoff level, omit children array (matching official server v2.4.2)
+                nodes.push(TreeNode {
+                    name,
+                    kind: "directory",
+                    children: None,
+                });
             } else {
-                cap_path.join(&name)
-            };
-            let children = build_tree_recursive(
-                dir,
-                &child_cap,
-                &child_rel,
-                excludes,
-                depth + 1,
-                max_depth,
-                max_entries,
-                count,
-                truncated,
-                cancel,
-            )?;
-            nodes.push(TreeNode {
-                name,
-                kind: "directory",
-                children: Some(children),
-            });
+                let child_cap = if cap_path == Path::new(".") {
+                    Path::new(&name).to_path_buf()
+                } else {
+                    cap_path.join(&name)
+                };
+                let children = build_tree_recursive(
+                    dir,
+                    &child_cap,
+                    &child_rel,
+                    excludes,
+                    depth + 1,
+                    max_depth,
+                    max_entries,
+                    count,
+                    truncated,
+                    cancel,
+                )?;
+                nodes.push(TreeNode {
+                    name,
+                    kind: "directory",
+                    children: Some(children),
+                });
+            }
         } else {
             nodes.push(TreeNode {
                 name,

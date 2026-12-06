@@ -19,8 +19,8 @@ A high-performance, capability-sandboxed **Rust** re-architecture of the officia
 Full drop-in parity with `@modelcontextprotocol/server-filesystem` plus content search and observability:
 
 - **Reading:** `read_text_file` (`head`, backwards-chunked `tail`, `offset_line`/`limit_lines`), `read_file` (alias), `read_media_file` (base64 + MIME), `read_multiple_files`
-- **Writing & Editing:** `write_file` (atomic), `edit_file` (exact + indentation-preserving whitespace match + unified diff + `dryRun`), `create_directory`, `move_file`
-- **Directory & Metadata:** `list_directory`, `list_directory_with_sizes`, `directory_tree` (bounded depth/entries + glob excludes), `get_file_info`, `list_allowed_directories`
+- **Writing & Editing:** `write_file` (atomic), `append_file`, `edit_file` (exact + indentation-preserving whitespace match + unified diff + `dryRun`), `create_directory`, `move_file`, `copy_file`
+- **Directory & Metadata:** `list_directory`, `list_directory_with_sizes`, `directory_tree` (bounded `depth`/`maxDepth` & `maxEntries` + glob excludes), `get_file_info`, `list_allowed_directories`
 - **Search & Telemetry:** `search_files` (parallel DFA glob walker), `grep_files` (parallel regex/literal content search), `get_metrics` (live latency percentiles)
 
 ## Quickstart
@@ -35,10 +35,20 @@ cargo build --release
 ./target/release/mcp-filesystem-rs /path/to/allowed/dir1 /path/to/allowed/dir2
 ```
 
+### Run (Streamable HTTP)
+```bash
+./target/release/mcp-filesystem-rs --transport streamable-http --port 3001 /path/to/allowed/dir
+# Endpoint: http://127.0.0.1:3001/mcp
+```
+
 ### CLI Flags
 ```text
---read-only               Disable all mutating tools globally
+--transport <MODE>        stdio (default) or streamable-http
+--host <HOST>             HTTP bind host (default: HOST env var or 127.0.0.1)
+--port <PORT>             HTTP bind port (default: PORT env var or 3001)
+--read-only               Disable all mutating tools globally (and omit them from tools/list)
 --read-only-dir <DIR>     Expose additional directories as strictly read-only
+--confine-roots           Confine dynamic client MCP Roots within CLI allowed directories
 --max-read-bytes <BYTES>  Max size per full file read (default: 10 MiB)
 --fsync                   Call fsync (sync_data) before atomic rename on every write/edit
 --metrics-stderr          Emit per-tool JSON latency logs to stderr
@@ -99,7 +109,8 @@ node scripts/compare_bench.mjs \
 
 ```text
 src/
-├── main.rs        # CLI flags (clap), root initialization, stdio boot
+├── main.rs        # CLI flags (clap), root initialization, stdio / HTTP boot
+├── http.rs        # Stateless Streamable HTTP transport (/mcp, localhost Origin check)
 ├── sandbox.rs     # Capability-based Sandbox (cap_std::fs::Dir + MCP Roots)
 ├── cancel.rs      # Lock-free CancelToken wired to notifications/cancelled
 ├── metrics.rs     # Per-tool latency histograms (p50/p95/p99) & stderr JSON logging

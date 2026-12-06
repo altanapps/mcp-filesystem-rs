@@ -34,7 +34,7 @@ pub struct EditOutput {
 }
 
 /// Atomically write content to a file inside the capability sandbox
-/// (write to sibling temp file + flush + atomic rename via `cap_std::fs::Dir`).
+/// (write to sibling temp file + optional sync + atomic rename via `cap_std::fs::Dir`).
 pub fn write_file(
     sandbox: &Sandbox,
     path: &str,
@@ -64,6 +64,114 @@ pub fn write_file(
         bytes_written: content.len() as u64,
         path: resolved.abs_path,
     })
+}
+
+/// Append text verbatim to a file inside the capability sandbox (creating it if it does not exist).
+pub fn append_file(
+    sandbox: &Sandbox,
+    path: &str,
+    content: &str,
+    cancel: &CancelToken,
+) -> FsResult<WriteOutput> {
+    if cancel.is_cancelled() {
+        return Err(FsError::Cancelled);
+    }
+
+    let resolved = sandbox.resolve_writable(path)?;
+    if resolved.is_root() {
+        return Err(FsError::InvalidInput(
+            "Cannot append directly to a root directory path".to_string(),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+
+    let mut file = resolved
+        .root
+        .dir
+        .open_with(resolved.cap_path(), &opts)
+        .map_err(|e| map_cap_io_err(e, path))?;
+
+    file.write_all(content.as_bytes())
+        .map_err(|e| map_cap_io_err(e, path))?;
+    if sandbox.fsync_writes() {
+        file.sync_data().map_err(|e| map_cap_io_err(e, path))?;
+    }
+
+    Ok(WriteOutput {
+        bytes_written: content.len() as u64,
+        path: resolved.abs_path,
+    })
+}
+
+/// Copy a file within the capability sandbox without overwriting an existing destination.
+pub fn copy_file(
+    sandbox: &Sandbox,
+    source: &str,
+    destination: &str,
+    cancel: &CancelToken,
+) -> FsResult<(PathBuf, PathBuf, u64)> {
+    if cancel.is_cancelled() {
+        return Err(FsError::Cancelled);
+    }
+
+    let src = sandbox.resolve(source)?;
+    let dst = sandbox.resolve_writable(destination)?;
+
+    if src.is_root() || dst.is_root() {
+        return Err(FsError::InvalidInput(
+            "Cannot copy a root directory".to_string(),
+        ));
+    }
+
+    let mut src_file = src
+        .root
+        .dir
+        .open(src.cap_path())
+        .map_err(|e| map_cap_io_err(e, source))?;
+    let meta = src_file.metadata().map_err(|e| map_cap_io_err(e, source))?;
+    if !meta.is_file() {
+        return Err(FsError::InvalidInput(format!(
+            "Source '{}' is not a regular file",
+            source
+        )));
+    }
+
+    // Destination must not already exist (create_new enforces atomic O_EXCL)
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    let mut dst_file = dst
+        .root
+        .dir
+        .open_with(dst.cap_path(), &dst_opts)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                FsError::InvalidInput(format!("Destination '{}' already exists", destination))
+            } else {
+                map_cap_io_err(e, destination)
+            }
+        })?;
+
+    let copied = match std::io::copy(&mut src_file, &mut dst_file) {
+        Ok(n) => {
+            if sandbox.fsync_writes() {
+                if let Err(err) = dst_file.sync_data() {
+                    drop(dst_file);
+                    let _ = dst.root.dir.remove_file(dst.cap_path());
+                    return Err(map_cap_io_err(err, destination));
+                }
+            }
+            n
+        }
+        Err(err) => {
+            drop(dst_file);
+            let _ = dst.root.dir.remove_file(dst.cap_path());
+            return Err(map_cap_io_err(err, destination));
+        }
+    };
+
+    Ok((src.abs_path, dst.abs_path, copied))
 }
 
 /// Apply one or more pattern edits to a file, supporting exact matching and
