@@ -37,7 +37,7 @@ The official Node.js `@modelcontextprotocol/server-filesystem` is a great refere
 
 ## Quick Install
 
-### macOS & Linux (One-Line Installer)
+### macOS & Linux (One-Line Installer with SHA-256 Verification)
 ```sh
 curl -fsSL https://raw.githubusercontent.com/altanapps/mcp-filesystem-rs/main/install.sh | sh
 ```
@@ -117,6 +117,8 @@ mcp-filesystem-rs --transport streamable-http --host 127.0.0.1 --port 3001 /path
 - **Dynamic Alias Verification (`#5183`):** Symlinked root aliases (such as `/tmp` → `/private/tmp` on macOS) are re-checked on access so retargeting a root alias outside the sandbox after startup is blocked.
 - **Special-File & Encoding Guards:** Checks `symlink_metadata` before `open()` so POSIX FIFOs/sockets can never hang worker threads; rejects `NUL` bytes, `U+FFFD` unrepresentable UTF-8 paths, and Windows drive paths on POSIX hosts.
 - **Inode & Permission Preservation (`#4512`):** Overwriting or editing an existing file writes in place—preserving inode, birthtime, permissions, hard links, and honoring `0444` read-only files—while newly created files use atomic temp-file + `rename` (with optional `--fsync`).
+
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
 ---
 

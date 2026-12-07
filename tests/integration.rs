@@ -729,3 +729,24 @@ fn test_cancellation_token_aborts_immediately() {
     );
     assert_eq!(res.is_error, Some(true));
 }
+
+#[test]
+fn test_concurrency_limiter_bounds_and_drains_cleanly() {
+    use mcp_filesystem_rs::server::ConcurrencyLimiter;
+    use std::time::Duration;
+
+    let limiter = ConcurrencyLimiter::new(2);
+    assert!(limiter.wait_idle(Duration::from_millis(10)));
+
+    let p1 = limiter.acquire();
+    let p2 = limiter.acquire();
+    assert!(!limiter.wait_idle(Duration::from_millis(20)));
+
+    let limiter_bg = Arc::clone(&limiter);
+    let waiter = thread::spawn(move || limiter_bg.wait_idle(Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(20));
+    drop(p1);
+    drop(p2);
+
+    assert!(waiter.join().unwrap());
+}

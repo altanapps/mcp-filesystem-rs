@@ -1,14 +1,42 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, ValueEnum};
 
-use mcp_filesystem_rs::http::{DEFAULT_HOST, DEFAULT_PORT, serve_http_blocking};
+use mcp_filesystem_rs::http::{DEFAULT_HOST, DEFAULT_PORT, serve_http_with_shutdown};
 use mcp_filesystem_rs::metrics::MetricsRegistry;
 use mcp_filesystem_rs::sandbox::{RootConfig, Sandbox};
 use mcp_filesystem_rs::server::McpServer;
 use mcp_filesystem_rs::transport::StdioTransport;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum TransportMode {
@@ -137,7 +165,8 @@ fn main() -> ExitCode {
                 },
             };
 
-            if let Err(err) = serve_http_blocking(server, &host, port) {
+            install_signal_handlers();
+            if let Err(err) = serve_http_with_shutdown(server, &host, port, shutdown_requested) {
                 eprintln!("HTTP server error: {}", err);
                 return ExitCode::from(1);
             }

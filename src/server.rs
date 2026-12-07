@@ -149,7 +149,11 @@ impl Drop for ConcurrencyPermit {
             .lock()
             .expect("concurrency mutex poisoned");
         *count = count.saturating_sub(1);
-        self.limiter.condvar.notify_one();
+        if *count == 0 {
+            self.limiter.condvar.notify_all();
+        } else {
+            self.limiter.condvar.notify_one();
+        }
     }
 }
 
@@ -174,6 +178,27 @@ impl ConcurrencyLimiter {
         ConcurrencyPermit {
             limiter: Arc::clone(self),
         }
+    }
+
+    /// Wait up to `timeout` for all currently active permits to be released.
+    /// Returns `true` if the server drained cleanly to zero in-flight operations.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let mut count = self.in_flight.lock().expect("concurrency mutex poisoned");
+        let deadline = Instant::now() + timeout;
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, res) = self
+                .condvar
+                .wait_timeout(count, remaining)
+                .expect("concurrency condvar poisoned");
+            count = guard;
+            if res.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
     }
 }
 

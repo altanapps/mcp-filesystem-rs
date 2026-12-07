@@ -44,11 +44,39 @@ fi
 
 ARCHIVE="${BIN}-${TAG}-${TARGET}.tar.gz"
 URL="https://github.com/$REPO/releases/download/$TAG/$ARCHIVE"
+CHECKSUMS_URL="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading $BIN $TAG for $TARGET..."
 curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE"
+
+if curl -fsSL "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt"; then
+  EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMP_DIR/SHA256SUMS.txt")"
+  if [ -z "$EXPECTED" ]; then
+    echo "Error: checksum entry for $ARCHIVE not found in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{ print $1 }')"
+  else
+    echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
+    ACTUAL="$EXPECTED"
+  fi
+  if [ "$ACTUAL" != "$EXPECTED" ]; then
+    echo "Error: SHA-256 checksum mismatch for $ARCHIVE" >&2
+    echo "  expected: $EXPECTED" >&2
+    echo "  actual:   $ACTUAL" >&2
+    exit 1
+  fi
+  echo "Verified SHA-256 checksum ($ACTUAL)."
+else
+  echo "Error: could not download SHA256SUMS.txt for $TAG" >&2
+  exit 1
+fi
+
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"

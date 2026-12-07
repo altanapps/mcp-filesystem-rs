@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::server::McpServer;
+use crate::server::{ConcurrencyLimiter, McpServer};
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 3001;
@@ -20,6 +20,7 @@ pub struct HttpServerHandle {
     pub addr: SocketAddr,
     pub url: String,
     shutdown: Arc<AtomicBool>,
+    limiter: Arc<ConcurrencyLimiter>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -31,6 +32,7 @@ impl HttpServerHandle {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
+        let _ = self.limiter.wait_idle(Duration::from_secs(5));
     }
 }
 
@@ -41,6 +43,7 @@ impl Drop for HttpServerHandle {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
+        let _ = self.limiter.wait_idle(Duration::from_secs(5));
     }
 }
 
@@ -61,6 +64,7 @@ pub fn start_http_server(
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_loop = Arc::clone(&shutdown);
 
+    let limiter = Arc::clone(server.limiter());
     let join = thread::spawn(move || {
         for stream_res in listener.incoming() {
             if shutdown_loop.load(Ordering::Acquire) {
@@ -82,32 +86,61 @@ pub fn start_http_server(
         addr: local_addr,
         url,
         shutdown,
+        limiter,
         join: Some(join),
     })
 }
 
 /// Run the Streamable HTTP server in the foreground until interrupted.
 pub fn serve_http_blocking(server: Arc<McpServer>, host: &str, port: u16) -> io::Result<()> {
+    serve_http_with_shutdown(server, host, port, || false)
+}
+
+/// Run the Streamable HTTP server in the foreground until `should_stop()` returns `true`,
+/// then drain in-flight requests cleanly for up to 10 seconds before returning.
+pub fn serve_http_with_shutdown<F>(
+    server: Arc<McpServer>,
+    host: &str,
+    port: u16,
+    should_stop: F,
+) -> io::Result<()>
+where
+    F: Fn() -> bool,
+{
     let bind_addr = format_bind_addr(host, port);
     let listener = TcpListener::bind(&bind_addr)?;
+    listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     eprintln!(
         "mcp-filesystem-rs Streamable HTTP listening on {}",
         format_endpoint_url(&local_addr)
     );
 
-    for stream_res in listener.incoming() {
-        let Ok(stream) = stream_res else {
-            continue;
-        };
-        let srv = Arc::clone(&server);
-        let permit = srv.limiter().acquire();
-        thread::spawn(move || {
-            let _permit = permit;
-            let _ = handle_connection(stream, &srv);
-        });
+    loop {
+        if should_stop() {
+            eprintln!("mcp-filesystem-rs received shutdown signal; draining in-flight requests...");
+            let _ = server.limiter().wait_idle(Duration::from_secs(10));
+            return Ok(());
+        }
+
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let srv = Arc::clone(&server);
+                let permit = srv.limiter().acquire();
+                thread::spawn(move || {
+                    let _permit = permit;
+                    let _ = handle_connection(stream, &srv);
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
-    Ok(())
 }
 
 fn format_bind_addr(host: &str, port: u16) -> String {
