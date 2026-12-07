@@ -56,6 +56,10 @@ struct Cli {
     #[arg(long = "max-read-bytes", default_value_t = Sandbox::DEFAULT_MAX_READ_BYTES)]
     max_read_bytes: u64,
 
+    /// Maximum concurrent in-flight tool calls or HTTP connections (default: 64)
+    #[arg(long = "max-concurrency", default_value_t = McpServer::DEFAULT_MAX_CONCURRENCY)]
+    max_concurrency: usize,
+
     /// Emit structured JSON latency metrics for every tool call to stderr
     #[arg(long = "metrics-stderr")]
     metrics_stderr: bool,
@@ -101,7 +105,11 @@ fn main() -> ExitCode {
     };
 
     let metrics = Arc::new(MetricsRegistry::new(cli.metrics_stderr));
-    let server = Arc::new(McpServer::new(sandbox, metrics));
+    let server = Arc::new(McpServer::with_max_concurrency(
+        sandbox,
+        metrics,
+        cli.max_concurrency,
+    ));
 
     match cli.transport {
         TransportMode::Stdio => {

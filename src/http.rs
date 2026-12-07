@@ -70,7 +70,9 @@ pub fn start_http_server(
                 continue;
             };
             let srv = Arc::clone(&server);
+            let permit = srv.limiter().acquire();
             thread::spawn(move || {
+                let _permit = permit;
                 let _ = handle_connection(stream, &srv);
             });
         }
@@ -99,7 +101,9 @@ pub fn serve_http_blocking(server: Arc<McpServer>, host: &str, port: u16) -> io:
             continue;
         };
         let srv = Arc::clone(&server);
+        let permit = srv.limiter().acquire();
         thread::spawn(move || {
+            let _permit = permit;
             let _ = handle_connection(stream, &srv);
         });
     }

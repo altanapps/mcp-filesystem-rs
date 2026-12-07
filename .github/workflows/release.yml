@@ -43,7 +43,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin mcp-filesystem-rs
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin mcp-filesystem-rs
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -88,5 +88,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ github.ref_name }}" artifacts/* \
+            --repo "${{ github.repository }}" \
             --title "mcp-filesystem-rs ${{ github.ref_name }}" \
             --generate-notes

@@ -141,6 +141,7 @@ Full drop-in parity with `@modelcontextprotocol/server-filesystem` **v2.4.2** (1
 --read-only-dir <DIR>     Expose additional directories as strictly read-only
 --confine-roots           Confine dynamic client MCP Roots within CLI allowed directories
 --max-read-bytes <BYTES>  Max size per full file read (default: 10 MiB)
+--max-concurrency <N>     Max concurrent tool/HTTP worker threads (default: 64)
 --fsync                   Call fsync (sync_data) before returning on writes/edits
 --metrics-stderr          Emit per-tool JSON latency logs to stderr
 ```

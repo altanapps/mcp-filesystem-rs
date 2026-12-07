@@ -812,7 +812,6 @@ fn access_denied_msg(path: &Path, roots: &[Arc<RootEntry>]) -> String {
     )
 }
 
-#[cfg(unix)]
 fn is_windows_drive_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 3
@@ -980,25 +979,42 @@ pub fn lexical_normalize(path: &Path) -> PathBuf {
 
 pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    // Reject remote hosts (anything other than empty authority `file:///...` or `file://localhost/...`)
-    let path_str = if rest.starts_with('/') {
-        rest
-    } else if let Some(after_local) = rest.strip_prefix("localhost/") {
-        // Restore leading slash
-        return Some(PathBuf::from(format!("/{}", percent_decode(after_local))));
+    let raw_path = if let Some(after_local) = rest.strip_prefix("localhost/") {
+        format!("/{}", percent_decode(after_local))
+    } else if rest.starts_with('/') || (cfg!(windows) && is_windows_drive_path(rest)) {
+        percent_decode(rest)
     } else {
         return None;
     };
-    let decoded = percent_decode(path_str);
-    Some(PathBuf::from(decoded))
+
+    // RFC 8089 Windows drive URIs have a leading slash before the drive letter:
+    // `file:///C:/Users/...` -> `C:/Users/...`
+    let normalized = strip_leading_slash_before_drive(&raw_path);
+    Some(PathBuf::from(normalized))
 }
 
-/// Percent-encode a local path into a `file://` URL (matching Node's `pathToFileURL`).
+fn strip_leading_slash_before_drive(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+/// Percent-encode a local path into an RFC 8089 `file://` URL (matching Node's `pathToFileURL`).
 pub fn path_to_file_url(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() + 16);
-    out.push_str("file://");
-    for &b in raw.as_bytes() {
+    let raw_os = path.to_string_lossy();
+    // Strip Windows verbatim prefix `\\?\` if present and normalize backslashes to `/`
+    let cleaned = raw_os.strip_prefix(r"\\?\").unwrap_or(&raw_os);
+    let forward = cleaned.replace('\\', "/");
+    let mut out = String::with_capacity(forward.len() + 16);
+    if forward.starts_with('/') {
+        out.push_str("file://");
+    } else {
+        out.push_str("file:///");
+    }
+    for &b in forward.as_bytes() {
         let safe = b.is_ascii_alphanumeric()
             || matches!(
                 b,

@@ -130,19 +130,82 @@ impl RootsBarrier {
     }
 }
 
+/// Lightweight bounded concurrency semaphore to cap simultaneous worker threads / connections.
+pub struct ConcurrencyLimiter {
+    max: usize,
+    in_flight: Mutex<usize>,
+    condvar: Condvar,
+}
+
+pub struct ConcurrencyPermit {
+    limiter: Arc<ConcurrencyLimiter>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let mut count = self
+            .limiter
+            .in_flight
+            .lock()
+            .expect("concurrency mutex poisoned");
+        *count = count.saturating_sub(1);
+        self.limiter.condvar.notify_one();
+    }
+}
+
+impl ConcurrencyLimiter {
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max: max.max(1),
+            in_flight: Mutex::new(0),
+            condvar: Condvar::new(),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>) -> ConcurrencyPermit {
+        let mut count = self.in_flight.lock().expect("concurrency mutex poisoned");
+        while *count >= self.max {
+            count = self
+                .condvar
+                .wait(count)
+                .expect("concurrency condvar poisoned");
+        }
+        *count += 1;
+        ConcurrencyPermit {
+            limiter: Arc::clone(self),
+        }
+    }
+}
+
 pub struct McpServer {
     sandbox: Arc<Sandbox>,
     metrics: Arc<MetricsRegistry>,
     active_requests: Arc<Mutex<HashMap<String, CancelToken>>>,
+    limiter: Arc<ConcurrencyLimiter>,
 }
 
 impl McpServer {
+    pub const DEFAULT_MAX_CONCURRENCY: usize = 64;
+
     pub fn new(sandbox: Arc<Sandbox>, metrics: Arc<MetricsRegistry>) -> Self {
+        Self::with_max_concurrency(sandbox, metrics, Self::DEFAULT_MAX_CONCURRENCY)
+    }
+
+    pub fn with_max_concurrency(
+        sandbox: Arc<Sandbox>,
+        metrics: Arc<MetricsRegistry>,
+        max_concurrency: usize,
+    ) -> Self {
         Self {
             sandbox,
             metrics,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
+            limiter: ConcurrencyLimiter::new(max_concurrency),
         }
+    }
+
+    pub fn limiter(&self) -> &Arc<ConcurrencyLimiter> {
+        &self.limiter
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
@@ -275,10 +338,13 @@ impl McpServer {
                     };
                     let sandbox = Arc::clone(&self.sandbox);
                     let barrier = Arc::clone(&roots_barrier);
+                    let limiter = Arc::clone(&self.limiter);
                     let tx = out_tx.clone();
                     let params = msg.params;
                     workers.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
+                    let permit = limiter.acquire();
                     let handle = thread::spawn(move || {
+                        let _permit = permit;
                         barrier.wait_settled();
                         let resp = handle_read_resource(&sandbox, id, params.as_ref());
                         send_response(&tx, resp);
@@ -303,12 +369,15 @@ impl McpServer {
                     let metrics = Arc::clone(&self.metrics);
                     let active = Arc::clone(&self.active_requests);
                     let barrier = Arc::clone(&roots_barrier);
+                    let limiter = Arc::clone(&self.limiter);
                     let tx = out_tx.clone();
                     let params = msg.params.unwrap_or(Value::Null);
 
                     workers.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
+                    let permit = limiter.acquire();
 
                     let handle = thread::spawn(move || {
+                        let _permit = permit;
                         barrier.wait_settled();
                         let response = handle_tool_call(&sandbox, &metrics, id, params, &cancel);
                         {

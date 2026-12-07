@@ -63,7 +63,9 @@ fn test_read_write_edit_head_tail_and_range() {
     let file_path = tmp.path().join("sample.txt");
     let file_str = file_path.to_string_lossy().into_owned();
 
-    let lines: Vec<String> = (1..=50).map(|i| format!("line-{:02}: hello world", i)).collect();
+    let lines: Vec<String> = (1..=50)
+        .map(|i| format!("line-{:02}: hello world", i))
+        .collect();
     let content = lines.join("\n") + "\n";
 
     call_ok(
@@ -77,11 +79,22 @@ fn test_read_write_edit_head_tail_and_range() {
     assert_eq!(full, content);
 
     // Head read
-    let head = call_ok(&server, "read_text_file", json!({ "path": file_str, "head": 3 }));
-    assert_eq!(head, "line-01: hello world\nline-02: hello world\nline-03: hello world");
+    let head = call_ok(
+        &server,
+        "read_text_file",
+        json!({ "path": file_str, "head": 3 }),
+    );
+    assert_eq!(
+        head,
+        "line-01: hello world\nline-02: hello world\nline-03: hello world"
+    );
 
     // Tail read
-    let tail = call_ok(&server, "read_text_file", json!({ "path": file_str, "tail": 2 }));
+    let tail = call_ok(
+        &server,
+        "read_text_file",
+        json!({ "path": file_str, "tail": 2 }),
+    );
     assert_eq!(tail, "line-49: hello world\nline-50: hello world");
 
     // Range read (1-indexed)
@@ -105,7 +118,11 @@ fn test_read_write_edit_head_tail_and_range() {
     assert!(dry_diff.contains("-line-01: hello world"));
     assert!(dry_diff.contains("+line-01: edited"));
     assert_eq!(
-        call_ok(&server, "read_text_file", json!({ "path": file_str, "head": 1 })),
+        call_ok(
+            &server,
+            "read_text_file",
+            json!({ "path": file_str, "head": 1 })
+        ),
         "line-01: hello world"
     );
 
@@ -121,7 +138,11 @@ fn test_read_write_edit_head_tail_and_range() {
     );
     assert!(diff.contains("+line-01: edited"));
     assert_eq!(
-        call_ok(&server, "read_text_file", json!({ "path": file_str, "head": 1 })),
+        call_ok(
+            &server,
+            "read_text_file",
+            json!({ "path": file_str, "head": 1 })
+        ),
         "line-01: edited"
     );
 }
@@ -184,7 +205,11 @@ fn test_sandbox_blocks_traversal_and_symlink_escapes() {
     assert!(err1.contains("Access denied"));
 
     // Lexical traversal blocked
-    let traversal = format!("{}/../{}", allowed.path().display(), outside.path().file_name().unwrap().to_string_lossy());
+    let traversal = format!(
+        "{}/../{}",
+        allowed.path().display(),
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
     let err2 = call_err(&server, "list_directory", json!({ "path": traversal }));
     assert!(err2.contains("Access denied"));
 
@@ -197,7 +222,11 @@ fn test_sandbox_blocks_traversal_and_symlink_escapes() {
             "read_text_file",
             json!({ "path": link_path.to_string_lossy() }),
         );
-        assert!(err3.contains("Access denied"), "expected Access denied, got: {}", err3);
+        assert!(
+            err3.contains("Access denied"),
+            "expected Access denied, got: {}",
+            err3
+        );
 
         // grep_files must also never leak symlinked outside files
         let grep_out = call_ok(
@@ -255,11 +284,7 @@ fn test_directory_search_grep_and_move() {
         "pub fn compute_value(x: i32) -> i32 {\n    x * 2\n}\n",
     )
     .unwrap();
-    fs::write(
-        root.join("ignored_dir/skip.rs"),
-        "fn compute_value() {}\n",
-    )
-    .unwrap();
+    fs::write(root.join("ignored_dir/skip.rs"), "fn compute_value() {}\n").unwrap();
     // Binary file containing NUL bytes should be skipped by grep
     fs::write(root.join("src/blob.bin"), b"compute_value\0\0\x01\x02").unwrap();
 
@@ -327,7 +352,12 @@ fn test_directory_search_grep_and_move() {
     let metrics_json = call_ok(&server, "get_metrics", json!({}));
     let metrics_val: Value = serde_json::from_str(&metrics_json).unwrap();
     assert!(metrics_val["total_calls"].as_u64().unwrap() >= 5);
-    assert!(metrics_val["tools"]["grep_files"]["calls"].as_u64().unwrap() == 1);
+    assert!(
+        metrics_val["tools"]["grep_files"]["calls"]
+            .as_u64()
+            .unwrap()
+            == 1
+    );
 }
 
 #[test]
@@ -358,7 +388,10 @@ fn test_jsonrpc_protocol_over_channel_transport() {
         .unwrap();
     let init_resp: Value = serde_json::from_str(&client.rx.recv().unwrap()).unwrap();
     assert_eq!(init_resp["id"], 1);
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "mcp-filesystem-rs");
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["name"],
+        "mcp-filesystem-rs"
+    );
 
     // 2. tools/list
     client
@@ -516,7 +549,10 @@ fn test_server_initiated_roots_list_and_confine_roots() {
 
     // Start server with 0 CLI dirs; wait for client MCP Roots via server->client roots/list
     let sandbox = Arc::new(Sandbox::new(vec![], false, None).unwrap());
-    let server = Arc::new(McpServer::new(sandbox, Arc::new(MetricsRegistry::new(false))));
+    let server = Arc::new(McpServer::new(
+        sandbox,
+        Arc::new(MetricsRegistry::new(false)),
+    ));
     let (transport, client) = ChannelTransport::pair();
 
     let server_clone = Arc::clone(&server);
@@ -574,8 +610,8 @@ fn test_server_initiated_roots_list_and_confine_roots() {
         )
         .unwrap();
 
-    // 4. Answer roots/list with root_a
-    let uri = format!("file://{}", root_a.path().display());
+    // 4. Answer roots/list with root_a (using RFC 8089 file:// URI for cross-platform Windows/Unix parity)
+    let uri = mcp_filesystem_rs::sandbox::path_to_file_url(root_a.path());
     client
         .tx
         .send(
@@ -590,7 +626,10 @@ fn test_server_initiated_roots_list_and_confine_roots() {
 
     let call_resp: Value = serde_json::from_str(&client.rx.recv().unwrap()).unwrap();
     assert_eq!(call_resp["id"], 2);
-    assert_eq!(call_resp["result"]["content"][0]["text"], "from dynamic root");
+    assert_eq!(
+        call_resp["result"]["content"][0]["text"],
+        "from dynamic root"
+    );
 
     drop(client.tx);
     handle.join().unwrap();
@@ -606,11 +645,33 @@ fn test_server_initiated_roots_list_and_confine_roots() {
     )
     .unwrap()
     .with_confine_roots(true);
-    let outside_uri = format!("file://{}", root_b.path().display());
-    let applied = confined.update_roots_from_uris(&[outside_uri], false).unwrap();
+    let outside_uri = mcp_filesystem_rs::sandbox::path_to_file_url(root_b.path());
+    let applied = confined
+        .update_roots_from_uris(&[outside_uri], false)
+        .unwrap();
     // Should retain root_a (and any symlink alias on macOS) and NOT include root_b
     assert!(applied.contains(&fs::canonicalize(root_a.path()).unwrap()));
     assert!(!applied.contains(&fs::canonicalize(root_b.path()).unwrap()));
+}
+
+#[test]
+fn test_windows_and_unix_file_uri_parsing() {
+    use mcp_filesystem_rs::sandbox::parse_file_uri;
+    use std::path::PathBuf;
+
+    assert_eq!(
+        parse_file_uri("file:///tmp/my%20folder/a.txt"),
+        Some(PathBuf::from("/tmp/my folder/a.txt"))
+    );
+    assert_eq!(
+        parse_file_uri("file:///C:/Users/alice/my%20repo"),
+        Some(PathBuf::from("C:/Users/alice/my repo"))
+    );
+    assert_eq!(
+        parse_file_uri("file://localhost/C:/Users/alice"),
+        Some(PathBuf::from("C:/Users/alice"))
+    );
+    assert_eq!(parse_file_uri("file://remote-host/share/file.txt"), None);
 }
 
 #[test]
