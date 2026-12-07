@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 280" width="860" height="280" role="img" aria-label="mcp-filesystem-rs architecture diagram">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131922"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#fb923c"/>
+    </marker>
+    <marker id="arrMuted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="280" rx="14" fill="url(#bg2)" stroke="#263040" stroke-width="1.5"/>
+
+  <!-- Server Container -->
+  <rect x="200" y="18" width="490" height="244" rx="12" fill="#161d29" stroke="#334155" stroke-width="1.25" stroke-dasharray="5 4"/>
+  <text x="216" y="38" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#94a3b8">mcp-filesystem-rs (2.6 MB static Rust binary)</text>
+
+  <!-- Client -->
+  <rect x="20" y="98" width="118" height="92" rx="10" fill="#1a2232" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="79" y="132" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">MCP Client</text>
+  <text x="79" y="153" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#94a3b8">Claude / Cursor</text>
+  <text x="79" y="171" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#94a3b8">Agent Harness</text>
+
+  <!-- Client <-> Transport -->
+  <line x1="140" y1="144" x2="214" y2="144" stroke="#fb923c" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <text x="177" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600" fill="#f8fafc">stdio</text>
+  <text x="177" y="162" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#94a3b8">/mcp HTTP</text>
+
+  <!-- Top Row inside Server: Roots Barrier + Metrics -->
+  <rect x="216" y="50" width="218" height="44" rx="8" fill="#1e293b" stroke="#475569" stroke-width="1.1"/>
+  <text x="228" y="69" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700" fill="#e2e8f0">RootsBarrier &amp; CancelToken</text>
+  <text x="228" y="85" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">Server→Client roots/list + aborts</text>
+
+  <rect x="454" y="50" width="220" height="44" rx="8" fill="#1e293b" stroke="#475569" stroke-width="1.1"/>
+  <text x="466" y="69" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700" fill="#e2e8f0">MetricsRegistry</text>
+  <text x="466" y="85" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">p50/p95/p99 + stderr JSON logs</text>
+
+  <line x1="286" y1="94" x2="286" y2="112" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arrMuted)"/>
+  <line x1="564" y1="94" x2="564" y2="112" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arrMuted)"/>
+
+  <!-- Middle Pipeline: Router -> Sandbox -> Parallel Ops -->
+  <rect x="216" y="114" width="134" height="80" rx="9" fill="#1a2232" stroke="#fb923c" stroke-width="1.4"/>
+  <text x="283" y="140" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700" fill="#f8fafc">server + http</text>
+  <text x="283" y="160" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">Concurrent workers</text>
+  <text x="283" y="177" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">18 tools + resources</text>
+
+  <line x1="350" y1="154" x2="372" y2="154" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="374" y="114" width="144" height="80" rx="9" fill="#1a2232" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="446" y="140" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700" fill="#f8fafc">cap-std Sandbox</text>
+  <text x="446" y="160" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">openat2 Dir handles</text>
+  <text x="446" y="177" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">POSIX symlink walk</text>
+
+  <line x1="518" y1="154" x2="540" y2="154" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <rect x="542" y="114" width="132" height="80" rx="9" fill="#1a2232" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="608" y="140" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700" fill="#f8fafc">ops/ Engine</text>
+  <text x="608" y="160" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">ignore + globset</text>
+  <text x="608" y="177" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" fill="#94a3b8">regex + similar diff</text>
+
+  <!-- Bottom strip inside Server -->
+  <rect x="216" y="210" width="458" height="36" rx="7" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="445" y="232" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#cbd5e1">Zero GC · Multi-threaded parallel walks · Bounded memory · Non-blocking FIFO &amp; UTF-8 guards</text>
+
+  <!-- Server <-> Local FS -->
+  <line x1="676" y1="154" x2="736" y2="154" stroke="#fb923c" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <text x="706" y="143" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#94a3b8">syscalls</text>
+
+  <!-- Local FS -->
+  <rect x="738" y="98" width="104" height="92" rx="10" fill="#1a2232" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="790" y="135" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">Local FS</text>
+  <text x="790" y="156" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#94a3b8">Confined</text>
+  <text x="790" y="174" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#94a3b8">roots only</text>
+</svg>
