@@ -10,7 +10,7 @@ name = "mcp-filesystem-rs"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 cap-std = "3"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
