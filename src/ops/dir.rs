@@ -1,7 +1,7 @@
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Dir;
-use chrono::{DateTime, Local};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 
@@ -387,8 +387,50 @@ pub fn format_file_info(info: &FileInfo) -> String {
 
 fn format_cap_time(t: cap_std::time::SystemTime) -> String {
     let std_time = t.into_std();
-    let dt: DateTime<Local> = std_time.into();
-    dt.format("%a %b %d %Y %H:%M:%S GMT%z").to_string()
+    let secs = match std_time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    format_unix_secs_utc(secs)
+}
+
+/// Format Unix timestamp seconds as a JS `Date.toString()`-compatible UTC timestamp
+/// (e.g. `Thu Jan 01 1970 00:00:00 GMT+0000`) using Howard Hinnant's civil-from-days algorithm.
+fn format_unix_secs_utc(secs: i64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let days_since_epoch = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let dow = (days_since_epoch + 4).rem_euclid(7) as usize;
+
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!(
+        "{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000",
+        DAYS[dow],
+        MONTHS[(month - 1) as usize],
+        day,
+        year,
+        hour,
+        minute,
+        second
+    )
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -440,4 +482,24 @@ pub fn build_globset(patterns: &[String]) -> FsResult<GlobSet> {
     builder
         .build()
         .map_err(|e| FsError::InvalidInput(format!("Failed to compile globset: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_unix_secs_utc;
+
+    #[test]
+    fn formats_utc_timestamps_accurately() {
+        assert_eq!(format_unix_secs_utc(0), "Thu Jan 01 1970 00:00:00 GMT+0000");
+        // 2024-02-29T23:59:59Z (leap day)
+        assert_eq!(
+            format_unix_secs_utc(1_709_251_199),
+            "Thu Feb 29 2024 23:59:59 GMT+0000"
+        );
+        // 1969-12-31T23:59:59Z (pre-epoch)
+        assert_eq!(
+            format_unix_secs_utc(-1),
+            "Wed Dec 31 1969 23:59:59 GMT+0000"
+        );
+    }
 }
